@@ -1,0 +1,2 @@
+- first create basic distributed ML inference (high availability)
+- then we go for system that has AI model  much large to does not fit on single node so we have to  distributed it on diffrent nodes   

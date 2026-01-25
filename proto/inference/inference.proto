@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package inference;
+
+option go_package = "github.com/montugol32/inference-system/proto/inference;inference";
+
+service InferenceService{
+    rpc Predict(PredictRequest) returns (PredictResponce);
+}
+
+message PredictRequest{
+    string request_id = 1;
+    string input_text = 2;
+    int64 timeout_ms = 3;
+    string model_version = 4;
+}
+
+message PredictResponce{
+    string request_id = 1;
+    string output_text = 2;
+    int64 latency_ms = 3;
+    LatencyBreakdown latency_breakdown = 4;
+    string worker_id = 5;
+}
+
+message LatencyBreakdown{
+    int64 queue_wait_ms = 1;
+    int64 preproccess_ms = 2;
+    int64 batch_wait_ms = 3;
+    int64 compute_ms = 4;
+    int64 postprocess_ms = 5;
+}
