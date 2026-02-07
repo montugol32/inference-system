@@ -20,6 +20,7 @@ build:proto
 	@mkdir -p bin
 	go build -o bin/worker ./cmd/worker
 	go build -o bin/client ./cmd/client
+	go build -o bin/frontend ./cmd/frontend
 	@echo "All binaries build successfully"
 
 clean:
@@ -39,6 +40,9 @@ run-worker-2:
 run-client:
 	./bin/client --text "hello"
 
+run-frontend:
+	./bin/frontend --port 8080  --worker localhost:50051,localhost:50052,localhost:50053
+
 dev: proto build
 
 deps:
@@ -55,6 +59,13 @@ run-workers:
 	./bin/worker --port 50053 --id worker-3 &
 	@echo "started 3 workers on ports 50052, 50052, 50053"
 
+run-system:
+	@echo "Starting workers"
+	docker compose up -d 
+	@sleep 2
+	@echo "Starting frontend"
+	./bin/frontend --port 8080  --worker localhost:50051,localhost:50052,localhost:50053
+
 stop-worker:
 	@pkills -f "bin/worker" || true
 	@echo "stopped all workers"
@@ -69,7 +80,7 @@ docker-up:
 	@echo "worker started in background"
 
 docker-down:
-	docker compose down -d
+	docker compose down 
 	@echo "worker stopped"
 
 docker-logs:
