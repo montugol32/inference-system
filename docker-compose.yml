@@ -1,0 +1,35 @@
+
+services:
+  worker-1:
+    build: 
+      context: .
+      dockerfile: cmd/worker/Dockerfile
+    ports:
+      - "50051:50051"
+    command: ["--port","50051","--id","worker-1"]
+    networks:
+      - intference-net 
+
+  worker-2:
+    build: 
+      context: .
+      dockerfile: cmd/worker/Dockerfile
+    ports:
+      - "50052:50051"
+    command: ["--port","50051","--id","worker-2"]
+    networks:
+      - intference-net 
+  
+  worker-3:
+    build: 
+      context: .
+      dockerfile: cmd/worker/Dockerfile
+    ports:
+      - "50053:50051"
+    command: ["--port","50051","--id","worker-3"]
+    networks:
+      - intference-net 
+
+networks:
+  intference-net:
+    driver: bridge
