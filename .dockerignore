@@ -1,0 +1,27 @@
+bin/
+
+.vscode/
+
+.idea/
+
+.git/
+
+.gitignore/
+
+*.md
+
+.DS_Store
+
+Dockerfile
+
+docker-compose.yml
+
+# Never needed in any image: the GGUF model is mounted as a volume at runtime
+# and the venv is rebuilt by pip inside the container. Together they add ~765MB
+# to the build context sent to the daemon on every build.
+ml/venv/
+ml/models/
+
+# Stale protoc output from a run without paths=source_relative; the real
+# generated code lives in proto/.
+github.com/

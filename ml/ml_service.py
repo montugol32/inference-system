@@ -1,0 +1,130 @@
+import grpc
+from concurrent import futures
+import time
+import logging
+import argparse
+
+import proto.ml_service.ml_service_pb2 as ml_service_pb2
+import proto.ml_service.ml_service_pb2_grpc as ml_service_pb2_grpc
+
+from llm.inference_engine import LLMInferenceEngine,LLMConfig,BackendType
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+class MLService(ml_service_pb2_grpc.MLServiceServicer):
+    def __init__(self,model_path:str,n_threads:int=4,n_gpu_layer:int=0):
+        logger.info(f"Initializing ML service")
+        logger.info(f" Model: {model_path}")
+        logger.info(f"Thread: {n_threads}")
+        logger.info(f" GPU layers: {n_gpu_layer}")
+
+        config = LLMConfig(
+            model_path=model_path,
+            backend=BackendType.LLAMA_CPP,
+            max_token=512,
+            temprature=0.7,
+            n_thread=n_threads,
+            n_gpu_layer=n_gpu_layer,
+        )
+
+        self.engine = LLMInferenceEngine(config)
+        self.model_name = model_path.split('/')[-1]
+        self.n_threads=n_threads
+        self.n_gpu_layer=n_gpu_layer
+
+        logger.info(f"ML service ready: {self.model_name}")
+    
+    def Health(self,request,context):
+        return ml_service_pb2.HealthResponse(
+            status="healthy",
+            model_name=self.model_name,
+            model_loaded=True,
+            backend="llama_cpp",
+            n_threads=self.n_threads,
+            n_gpu_layers=self.n_gpu_layer,
+        ) 
+    def InferBatch(self,request,context):
+        batch_start = time.time()
+        promts = request.prompts
+        batch_id = request.batch_id or "unknow"
+
+        # Requests serialize on the model lock, so by the time we get here the
+        # caller may already have timed out. Don't burn inference on a dead RPC.
+        if not context.is_active():
+            logger.warning(f"Batch {batch_id}: caller gone before inference, skipping")
+            context.abort(grpc.StatusCode.CANCELLED, "caller cancelled before inference")
+
+        logger.info(f"Batch {batch_id}:Received {len(promts)} promts")
+        max_token = request.max_tokens if request.max_tokens>0 else None
+        temperature = request.temperature if request.temperature >0 else None
+        top_p = request.top_p if request.top_p >0 else None
+
+        inference_result = self.engine.generate_batch(
+            prompts=promts,
+            max_tokens=max_token,
+            temperature=temperature,
+            top_p=top_p,
+        )
+
+        results = []
+        for i,result in enumerate(inference_result):
+            proto_result = ml_service_pb2.InferResult(
+                text = result.text,
+                token_generated = result.tokens_generated,
+                time_ms = result.time_ms,
+                error = result.error or "",
+            )
+            results.append(proto_result)
+
+            if result.error:
+                logger.error(f"[{i+1}/{len(promts)}] Error:{result.error}")
+            else:
+                logger.info(
+                    f"[{i+1}/{len(promts)}] {result.tokens_generated} tokens in {result.time_ms}ms "
+                    f"({result.token_per_second:.1f} tok/s, waited {result.wait_ms}ms for model lock)"
+                )
+            
+        batch_time = int((time.time()- batch_start)*1000)
+        logger.info(f"Batch {batch_id}: Complated in {batch_time}ms")
+
+        return ml_service_pb2.InferBatchResponse(
+            result = results,
+            batch_time_ms =batch_time,
+        )
+        
+def serve(port:int, model_path:str ,n_threads: int=4, n_gpu_layer:int=0):
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+
+    ml_service_pb2_grpc.add_MLServiceServicer_to_server(
+        MLService(model_path,n_threads,n_gpu_layer),server
+    )
+    server.add_insecure_port(f'[::]:{port}')
+    server.start()
+
+    logger.info(f"ML service listening on port {port}")
+    logger.info(f"Ready to serve inference request from go worker")
+
+    try:
+        server.wait_for_termination()
+    except KeyboardInterrupt:
+        logger.info(f"Shutting down")
+        server.stop()
+        
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Python ML service')
+    parser.add_argument('--port',type=int,default=50060,help='grpc port')
+    parser.add_argument('--model',type=str,required=True,help='path model file(.gguf)')
+    parser.add_argument('--threads',type=int,default=4,help='CPU threads')
+    parser.add_argument('--gpu-layer',type=int,default=0,help='GPU layers (0=CPU only)')
+
+    args = parser.parse_args()
+
+    serve(args.port,args.model,args.threads,args.gpu_layer)
+
+        
+        

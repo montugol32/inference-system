@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package ml_service;
+
+option go_package = "github.com/montugol32/inference-system/proto/ml_service";
+
+service MLService{
+    rpc InferBatch(InferBatchRequest) returns (InferBatchResponse);
+    rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+message InferBatchRequest{
+    repeated string prompts = 1;
+    int32 max_tokens = 2;
+    float temperature = 3;
+    float top_p = 4;
+    string batch_id = 5; 
+}
+
+message InferBatchResponse{
+    repeated InferResult result = 1;
+    int64 batch_time_ms = 2;
+}
+
+message InferResult{
+    string text = 1;
+    int32 token_generated = 2;
+    int64 time_ms = 3;
+    string error = 4;    
+}
+
+message HealthRequest{}
+
+message HealthResponse{
+    string status  = 1;
+    string model_name = 2;
+    bool model_loaded = 3;
+    string backend  = 4;
+    int32 n_threads = 5;
+    int32 n_gpu_layers = 6;
+}

@@ -5,6 +5,11 @@
 *.dylib
 bin/
 dist/
+# Stray binaries from a bare `go build ./cmd/<name>` at the repo root
+# (anchored so they don't match the cmd/ source dirs)
+/worker
+/frontend
+/client
 
 # Go
 *.test
@@ -43,6 +48,7 @@ ml/models/*.pt
 ml/models/*.onnx
 ml/models/*.h5
 ml/models/*.pb
+ml/models/*.gguf
 *.weights
 
 # Logs

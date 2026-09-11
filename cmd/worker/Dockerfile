@@ -19,7 +19,7 @@ WORKDIR /root/
 
 COPY --from=builder /worker .
 
-EXPOSE 50051
+EXPOSE 50051 9100
 
 ENTRYPOINT ["./worker"]
 

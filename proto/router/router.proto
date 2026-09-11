@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package router;
+
+option go_package = "github.com/montugol32/inference-system/proto/router";
+
+service RouterService{
+    
+    rpc Route(RouteRequest) returns (RouteResponse);
+
+    rpc GetWorker(GetWorkersRequest) returns (GetWorkersResponse);
+
+    rpc Health(RouterHealthRequest) returns (RouterHealthResponse);
+}
+
+// RouteRequest is sent by Gateway to Router
+message RouteRequest {
+  // Original inference request
+  string request_id   = 1;
+  string input_text   = 2;
+  string model_name   = 3;  // Which model to use
+  int64  timeout_ms   = 4;
+
+  // Generation parameters
+  int32  max_tokens   = 5;
+  float  temperature  = 6;
+}
+
+// RouteResponse contains the inference result
+message RouteResponse {
+  string request_id   = 1;
+  string output_text  = 2;
+  int64  latency_ms   = 3;
+  string worker_id    = 4;  // Which worker handled it
+  string model_name   = 5;  // Which model was used
+}
+
+// WorkerInfo describes a registered worker
+message WorkerInfo {
+  string worker_id    = 1;
+  string address      = 2;  // host:port
+  string model_name   = 3;  // Model this worker serves
+  bool   healthy      = 4;
+  int32  queue_depth  = 5;  // Current queue size
+}
+
+message GetWorkersRequest {}
+
+message GetWorkersResponse {
+  repeated WorkerInfo workers = 1;
+}
+
+message RouterHealthRequest {}
+
+message RouterHealthResponse {
+  string status         = 1;
+  int32  total_workers  = 2;
+  int32  healthy_workers = 3;
+}

@@ -14,7 +14,22 @@ proto:
 	protoc --go_out=. --go_opt=paths=source_relative\
 		--go-grpc_out=. --go-grpc_opt=paths=source_relative\
 		proto/inference/inference.proto
-	@echo "protobuf code generated"
+
+	protoc --go_out=. --go_opt=paths=source_relative \
+	       --go-grpc_out=. --go-grpc_opt=paths=source_relative \
+	       proto/ml_service/ml_service.proto
+
+	protoc --go_out=. --go_opt=paths=source_relative \
+	       --go-grpc_out=. --go-grpc_opt=paths=source_relative \
+	       proto/router/router.proto
+	
+	./.venv/bin/python -m grpc_tools.protoc \
+	    -I. \
+	    --python_out=ml \
+	    --grpc_python_out=ml \
+	    proto/ml_service/ml_service.proto
+
+	@echo "All proto files generated"
 
 build:proto
 	@mkdir -p bin
@@ -93,4 +108,3 @@ docker-clean:
 
 docker-restart: docker-down docker-build docker-up
 	@echo "Rebuilt and started"
-

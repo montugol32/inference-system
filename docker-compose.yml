@@ -1,35 +1,139 @@
 
 services:
+  ml-service-1:
+    build:
+      context: .
+      dockerfile: ml/Dockerfile
+    command:
+      - "python"
+      - "ml_service.py"
+      - "--port"
+      - "50060"
+      - "--model"
+      - "/models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+      - "--threads"
+      - "2"
+    volumes:
+      - ./ml/models:/models:ro
+    networks:
+      - inference-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.socket(); s.settimeout(3); s.connect(('localhost',50060)); s.close()"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 15s
+  ml-service-2:
+    build:
+      context: .
+      dockerfile: ml/Dockerfile
+    command:
+      - "python"
+      - "ml_service.py"
+      - "--port"
+      - "50060"
+      - "--model"
+      - "/models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+      - "--threads"
+      - "2"
+    volumes:
+      - ./ml/models:/models:ro
+    networks:
+      - inference-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.socket(); s.settimeout(3); s.connect(('localhost',50060)); s.close()"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 15s
+  ml-service-3:
+    build:
+      context: .
+      dockerfile: ml/Dockerfile
+    command:
+      - "python"
+      - "ml_service.py"
+      - "--port"
+      - "50060"
+      - "--model"
+      - "/models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"
+      - "--threads"
+      - "2"
+    volumes:
+      - ./ml/models:/models:ro
+    networks:
+      - inference-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.socket(); s.settimeout(3); s.connect(('localhost',50060)); s.close()"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 15s
   worker-1:
-    build: 
+    build:
       context: .
       dockerfile: cmd/worker/Dockerfile
+    command: ["--port","50051","--metrics-port","9100","--id","worker-1","--python-ml-addr","ml-service-1:50060","--queue-size","${WORKER_QUEUE_SIZE:-100}","--processors","${WORKER_PROCESSORS:-1}","--max-tokens","${WORKER_MAX_TOKENS:-128}"]
     ports:
+      # Exposed so tests can hit a worker directly, bypassing the frontend.
       - "50051:50051"
-    command: ["--port","50051","--id","worker-1"]
+      - "9101:9100"
+    depends_on:
+      ml-service-1:
+        condition: service_healthy
+    # Must exceed the worker's --drain-timeout, or Docker SIGKILLs mid-drain.
+    stop_grace_period: 90s
     networks:
-      - intference-net 
+      - inference-net
 
   worker-2:
-    build: 
+    build:
       context: .
       dockerfile: cmd/worker/Dockerfile
+    command: ["--port","50051","--metrics-port","9100","--id","worker-2","--python-ml-addr","ml-service-2:50060","--queue-size","${WORKER_QUEUE_SIZE:-100}","--processors","${WORKER_PROCESSORS:-1}","--max-tokens","${WORKER_MAX_TOKENS:-128}"]
     ports:
       - "50052:50051"
-    command: ["--port","50051","--id","worker-2"]
+      - "9102:9100"
+    depends_on:
+      ml-service-2:
+        condition: service_healthy
+    stop_grace_period: 90s
     networks:
-      - intference-net 
-  
+      - inference-net
+
   worker-3:
-    build: 
+    build:
       context: .
       dockerfile: cmd/worker/Dockerfile
+    command: ["--port","50051","--metrics-port","9100","--id","worker-3","--python-ml-addr","ml-service-3:50060","--queue-size","${WORKER_QUEUE_SIZE:-100}","--processors","${WORKER_PROCESSORS:-1}","--max-tokens","${WORKER_MAX_TOKENS:-128}"]
     ports:
       - "50053:50051"
-    command: ["--port","50051","--id","worker-3"]
+      - "9103:9100"
+    depends_on:
+      ml-service-3:
+        condition: service_healthy
+    stop_grace_period: 90s
     networks:
-      - intference-net 
+      - inference-net
+
+  frontend:
+    build:
+      context: .
+      dockerfile: cmd/frontend/Dockerfile
+    ports:
+      # Host port is overridable (FRONTEND_PORT=8081 docker compose up) because
+      # 8080 is a popular default and often already taken on a dev box.
+      - "${FRONTEND_PORT:-8080}:8080"
+      - "${FRONTEND_METRICS_PORT:-9100}:9100"
+    command: ["--port","8080","--metrics-port","9100","--workers","worker-1:50051,worker-2:50051,worker-3:50051"]
+    depends_on:
+      - worker-1
+      - worker-2
+      - worker-3
+    stop_grace_period: 45s
+    networks:
+      - inference-net
 
 networks:
-  intference-net:
+  inference-net:
     driver: bridge

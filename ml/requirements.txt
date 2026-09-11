@@ -1,0 +1,6 @@
+# LLM Inference
+llama-cpp-python==0.2.90
+
+# gRPC
+grpcio==1.62.0
+grpcio-tools==1.62.0
