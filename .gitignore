@@ -62,3 +62,6 @@ logs/
 # Test coverage
 coverage.txt
 *.cover
+
+# Local-only docs
+/project_combined.md
