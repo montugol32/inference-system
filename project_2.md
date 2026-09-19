@@ -1,11 +1,13 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.4.0  
+**Version:** 0.5.0  
 **Status:** Active Development  
-**Documentation Date:** 2026-05-15  
+**Documentation Date:** 2026-09-19  
 **Goal:** Production-grade distributed ML inference system  
-**Current State:** Full distributed stack running in Docker. Real LLM inference verified end-to-end.
+**Current State:** Full distributed stack running in Docker. Real LLM inference verified
+end-to-end. Phase 4 (bounded queue, backpressure, Prometheus metrics, graceful shutdown)
+is complete. Next: Kubernetes, then a vLLM backend.
 
 ---
 
@@ -55,29 +57,41 @@ A horizontally-scalable ML inference system with Go services for orchestration a
 ```text
 Client (Go test client / curl)
         │
-        │ gRPC
+        │ gRPC Predict
         ▼
-┌─────────────────────────────┐
-│     Frontend  :8080         │
-│  Round-robin load balancer  │
-└──────────────┬──────────────┘
-               │ gRPC
-    ┌──────────┼──────────┐
-    ▼          ▼          ▼
-Worker-1    Worker-2    Worker-3
- :50051      :50051      :50051
-    │          │          │
-    │ gRPC (ml_service.proto)
-    ▼          ▼          ▼
-ml-svc-1    ml-svc-2    ml-svc-3
- :50060      :50060      :50060
-    │          │          │
-    └──────────┴──────────┘
-         TinyLlama GGUF
-       llama-cpp-python
+┌────────────────────────────────────────────┐
+│   Frontend  :8080      (metrics :9100)     │
+│   - Round-robin worker selection           │
+│   - Retries on ResourceExhausted/Unavailable│
+│   - One deadline (--request-timeout) shared │
+│     across all retry attempts               │
+│   - Sheds to client if ALL workers busy     │
+└──────────────────┬─────────────────────────┘
+                   │ gRPC Predict (per attempt)
+      ┌────────────┼────────────┐
+      ▼            ▼            ▼
+  Worker-1     Worker-2     Worker-3
+  :50051       :50051       :50051
+  metrics:9101 metrics:9102 metrics:9103
+      │            │            │
+      │  Bounded queue (cap N) + processor pool
+      │  Enqueue: non-blocking, rejects when full
+      │  Processor: dequeue → InferBatch → respond
+      │
+      │ gRPC InferBatch (ml_service.proto)
+      ▼            ▼            ▼
+  ml-svc-1     ml-svc-2     ml-svc-3
+  :50060       :50060       :50060
+      │            │            │
+      └────────────┴────────────┘
+           TinyLlama GGUF
+          llama-cpp-python
 ```
 
 **1:1 mapping:** each Go worker is permanently paired to one Python ML service. They share no state with other pairs.
+
+**Resilience layer (Phase 4):** workers shed load instead of queueing unboundedly, and
+the frontend routes around shed load instead of failing the client outright.
 
 ### 2.2 Docker Compose Service Map
 
@@ -90,6 +104,12 @@ ml-svc-1    ml-svc-2    ml-svc-3
 | worker-2 | cmd/worker/Dockerfile | 50051 (internal) | ml-service-2 |
 | worker-3 | cmd/worker/Dockerfile | 50051 (internal) | ml-service-3 |
 | frontend | cmd/frontend/Dockerfile | **8080 (external)** | all workers |
+
+**Metrics ports:** worker-1/2/3 expose `/metrics` on host `9101`/`9102`/`9103`
+(container `9100`); frontend on host `9100`. Each process owns a private registry.
+
+**Shutdown grace:** workers set `stop_grace_period: 90s`, frontend `45s`. These must
+exceed the service's own `--drain-timeout`, or Docker SIGKILLs the process mid-drain.
 
 ### 2.3 Startup Ordering
 
@@ -108,19 +128,32 @@ ml-service-1/2/3 start
 ### 2.4 Current Request Lifecycle
 
 ```text
-1.  Client sends Predict(request_id, input_text) via gRPC
-2.  Frontend receives request, picks next worker (round-robin)
-3.  Frontend forwards with 60s timeout
-4.  Worker receives request
-5.  Worker enqueues request → if queue full: return ResourceExhausted immediately
-6.  Processor goroutine dequeues request
-7.  Processor calls InferBatch on paired Python ML service
-8.  Python runs llama.cpp inference
-9.  InferResult.text returned (with token count, time_ms, error field)
-10. Worker checks InferResult.error — propagates as gRPC error if set
-11. Worker returns output + full latency breakdown
-12. Frontend returns response to client
+1.  Client sends Predict(request_id, input_text) to frontend
+2.  Frontend wraps the call in ONE shared deadline (--request-timeout, 90s default)
+3.  Frontend picks a starting worker via round-robin offset
+4.  Frontend calls worker.Predict
+5.  Worker.Predict:
+      a. Wrap request as QueuedRequest, create buffered response channel
+      b. queue.Enqueue() — non-blocking
+         - full?  → Rejected metric++, return ResourceExhausted immediately
+         - space? → Enqueued metric++, block on respCh (or ctx.Done)
+6.  A processor goroutine (of N, default 1 — see §9.9) dequeues the request
+      a. Records queue wait time (worker_queue_wait_seconds)
+      b. If caller already cancelled: short-circuit with Canceled, skip the ML call
+      c. Calls InferBatch with a --ml-timeout deadline (default 60s)
+      d. Records worker_inference_duration_seconds (success only)
+      e. Classifies outcome: ok | cancelled | infer_error | model_error | empty_result
+      f. Sends QueuedResponse back on respCh
+7.  Worker.Predict receives from respCh, returns output + latency breakdown
+8.  Frontend receives result:
+      - success                        → return to client, record latency
+      - ResourceExhausted/Unavailable  → retry next worker (Retries metric++)
+      - any other error                → return to client immediately, no retry
+9.  If every worker sheds → frontend returns ResourceExhausted ("all N workers busy")
 ```
+
+Steps 5–6 (enqueue/backpressure) and the step-8 retry loop are Phase 4 additions.
+Before Phase 4 this was a straight call-through with no bounded queue and no shed path.
 
 ### 2.5 Verified End-to-End Result
 
@@ -155,10 +188,14 @@ inference-system/
 │
 ├── internal/
 │   ├── queue/
-│   │   └── bounded_queue.go        # 🔨 Real bounded queue (Phase 4 — in progress)
-│   ├── batch/                      # directory exists, not yet implemented
+│   │   ├── bounded_queue.go        # ✅ Bounded queue (Phase 4 — complete)
+│   │   └── bounded_queue_test.go   # ✅ Unit + concurrency/race coverage
+│   ├── metrics/
+│   │   └── metrics.go              # ✅ Prometheus registries (worker + frontend)
 │   ├── models/                     # directory exists, not yet implemented
 │   └── router/                     # directory exists, not yet implemented
+│
+│   NOTE: there is no internal/batch/ — the dynamic batcher was cancelled (§9.8)
 │
 ├── proto/
 │   ├── inference/
@@ -216,15 +253,28 @@ inference-system/
 
 **Responsibilities:**
 - Accept `Predict` gRPC requests
-- Select next worker with round-robin (thread-safe via mutex)
-- Forward with **60s timeout** (raised from 10s — CPU LLM inference needs headroom)
-- Return worker response to client
+- Select a starting worker with round-robin (thread-safe via mutex)
+- **Retry across the worker pool on shed errors** (`ResourceExhausted`, `Unavailable`)
+- Enforce **one shared deadline** across all retry attempts (`--request-timeout`, 90s)
+- Return `ResourceExhausted` to the client only when every worker sheds
+- Serve Prometheus metrics on `--metrics-port`
+- Drain in-flight requests on SIGTERM (`--drain-timeout`, 30s)
+
+**Flags:**
+```
+--port             int       Frontend gRPC port (default 8080)
+--metrics-port     int       HTTP port serving /metrics (default 9100)
+--workers          string    Comma-separated worker addresses
+--request-timeout  duration  Overall client deadline, across all retries (default 90s)
+--drain-timeout    duration  Max drain time on shutdown (default 30s)
+```
 
 **What it is not yet:**
 - Not an HTTP/REST gateway (gRPC only)
 - No auth, no rate limiting
 - No health-aware routing (does not remove dead workers from pool)
 - No model-aware routing (all workers treated as identical)
+- Static worker list — no service discovery (changes under Kubernetes, see §8)
 
 ---
 
@@ -242,6 +292,8 @@ inference-system/
 - Processor goroutines dequeue and call `InferBatch` on Python ML service
 - Check `InferResult.error` per result — propagate as gRPC error
 - Return real model output with latency breakdown
+- Serve Prometheus metrics on `--metrics-port`
+- Drain queued and in-flight work on SIGTERM (`--drain-timeout`, 60s)
 
 **Flags:**
 ```
@@ -249,14 +301,18 @@ inference-system/
 --id              string  Worker ID for logging (default "worker-1")
 --python-ml-addr  string  Paired ML service address (default "localhost:50060")
 --queue-size      int     Bounded queue capacity (default 100)
---processors      int     Goroutines pulling from queue (default 4)
---max-batch-size  int     Future batcher — not yet active (default 8)
---max-wait-ms     int     Future batcher — not yet active (default 20)
+--metrics-port    int     HTTP port serving /metrics (default 9100)
+--processors      int     Goroutines pulling from queue (default 1 — must match ML concurrency)
+--ml-timeout      dur     Deadline for a single InferBatch call (default 60s)
+--max-tokens      int     Max tokens generated per request (default 512)
+--drain-timeout   dur     Max drain time on shutdown (default 60s)
 ```
 
 **Still placeholder:**
 - Pre-processing and post-processing steps are stubs
-- Sends batch size = 1 to Python always (real dynamic batcher not yet built)
+
+**By design, not a gap:** the worker always sends `batch_size = 1` to Python. There
+is no dynamic batcher and no `--max-batch-size` / `--max-wait-ms` flag — see §9.8.
 
 ---
 
@@ -283,23 +339,62 @@ inference-system/
 
 - Loads GGUF model via `Llama` (llama-cpp-python)
 - Generates text per prompt; loops for batch
-- Batch processing is sequential (one prompt at a time) — acceptable until GPU batching is needed
+- **Batch processing is sequential**: `generate_batch()` loops over prompts and calls
+  `generate()` once each, and every `generate()` takes `self._model_lock`. An 8-prompt
+  batch is 8 sequential inferences, not one batched forward pass. This is the reason
+  there is no Go-side batcher (§9.8).
 
 ---
 
 ### 4.6 Bounded Queue (`internal/queue/bounded_queue.go`)
 
-**Language:** Go | **Status:** 🔨 In Progress (Phase 4)
+**Language:** Go | **Status:** ✅ Complete (Phase 4)
 
 - Backed by a buffered channel (inherently thread-safe, no mutex needed)
 - `Enqueue`: non-blocking — returns `ResourceExhausted` error immediately if full
 - `Dequeue`: blocks until item available or context cancelled (shutdown signal)
-- `Depth()`: atomic read — safe to call from metrics code
+- `Depth()`: returns `len(q.ch)` directly, not a tracked counter — see §9.10
+- `Capacity()`: fixed capacity, reported to the `worker_queue_capacity` gauge
 - Worker starts N processor goroutines that each loop on `Dequeue`
+- Covered by `bounded_queue_test.go`, including concurrency/race tests
 
 ---
 
-### 4.7 Router and Gateway
+### 4.7 Metrics (`internal/metrics/metrics.go`)
+
+**Language:** Go | **Status:** ✅ Complete (Phase 4)
+
+Each process builds its own private `prometheus.Registry` and serves it on its own
+`--metrics-port`. There is no global registry (§9.13).
+
+**Worker metrics** (all carry a `worker_id` const label):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `worker_queue_depth` | GaugeFunc | Live `q.Depth()` read, not an Inc/Dec gauge |
+| `worker_queue_capacity` | Gauge | Configured `--queue-size` |
+| `worker_requests_enqueued_total` | Counter | Accepted into the queue |
+| `worker_requests_rejected_total` | Counter | Shed — queue was full |
+| `worker_processors_busy` | Gauge | Processors currently inside an ML call |
+| `worker_requests_completed_total` | CounterVec | By outcome: ok, cancelled, infer_error, model_error, empty_result |
+| `worker_queue_wait_seconds` | Histogram | Enqueue → dequeue |
+| `worker_inference_duration_seconds` | Histogram | InferBatch duration (success only) |
+
+**Frontend metrics:**
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `frontend_requests_total` | CounterVec | By final outcome |
+| `frontend_worker_attempts_total` | CounterVec | By worker + result, one per forward attempt |
+| `frontend_retries_total` | Counter | Shed-triggered retries to another worker |
+| `frontend_request_duration_seconds` | Histogram | End-to-end client latency |
+
+`worker_queue_depth` is the intended **HPA signal** under Kubernetes — scaling on queue
+depth rather than CPU is the payoff for this phase.
+
+---
+
+### 4.8 Router and Gateway
 
 **Status:** 📋 Planned — proto defined, no implementation yet
 
@@ -358,6 +453,13 @@ docker compose up
 
 # Test through full chain
 ./bin/client --addr localhost:8080 --text "What is machine learning?"
+
+# Load test — 200 requests, 50 in flight (exercises backpressure)
+./bin/client --addr localhost:8080 -n 200 -c 50
+
+# Scrape metrics
+curl -s localhost:9100/metrics | grep frontend_    # frontend
+curl -s localhost:9101/metrics | grep worker_      # worker-1
 ```
 
 ### 6.3 Run Locally (without Docker)
@@ -402,55 +504,82 @@ Go worker wired to Python ML via `InferBatch` gRPC call. Dummy reverse-string lo
 ### ✅ Phase 3: Full Docker Stack
 `ml/Dockerfile` with build-essential + cmake for llama-cpp compile. Docker Compose updated: 3 ml-service containers, 1:1 pairing via `--python-ml-addr`, `depends_on: service_healthy`, TCP socket healthcheck, frontend timeout raised 10s → 60s, `grpc.Dial` → `grpc.NewClient`. Full stack verified: `client → frontend → worker → Python → real output` in Docker.
 
-### 🔨 Phase 4: Production Hardening — IN PROGRESS
+### ✅ Phase 4: Production Hardening — COMPLETE (commit `55af12f`)
 
 | Task | Status | Notes |
 |------|--------|-------|
-| Real bounded queue | 🔨 In Progress | `internal/queue/bounded_queue.go` written |
-| Worker updated to use queue | 🔨 In Progress | processor goroutine pool pattern |
-| Real dynamic batcher | 📋 Next | after queue is live |
-| Graceful shutdown | 📋 Next | SIGTERM → drain queue → exit |
-| Prometheus metrics | 📋 Planned | queue depth, compute latency, tokens/s |
-| Structured logging (JSON) | 📋 Planned | zerolog or slog |
+| Bounded queue (buffered channel) | ✅ Done | `internal/queue/bounded_queue.go` |
+| Non-blocking `Enqueue`, fast rejection when full | ✅ Done | same |
+| Context-aware `Dequeue` (clean goroutine exit) | ✅ Done | same |
+| Processor goroutine pool | ✅ Done | `cmd/worker/main.go` |
+| Backpressure → `ResourceExhausted` to caller | ✅ Done | `cmd/worker/main.go` |
+| Frontend retry-on-shed across worker pool | ✅ Done | `cmd/frontend/main.go` |
+| Prometheus metrics (worker + frontend) | ✅ Done | `internal/metrics/metrics.go` |
+| Graceful shutdown / drain on SIGTERM | ✅ Done | worker + frontend |
+| Queue unit tests incl. concurrency/race coverage | ✅ Done | `bounded_queue_test.go` |
+| Real dynamic batcher | ❌ Cancelled | Batching belongs in the engine — see §9.8 |
+| Structured logging (JSON) | 📋 Deferred | still stdlib `log`; folded into Phase 7 |
 
-### 📋 Phase 5: Routing Layer
-Router service (`cmd/router`) — model-aware worker selection, health checking, circuit breaker. Proto already defined.
+### 📋 Phase 5: Kubernetes — NEXT
 
-### 📋 Phase 6: API Gateway
+Ordered ahead of the vLLM work because it is unblocked on current hardware, while
+vLLM is not (§8). Scope:
+- `kind` cluster locally (nothing installed yet — no kubectl/kind/helm on this box)
+- Worker + ML service as a **two-container Pod** over `localhost:50060` — the natural
+  k8s expression of the 1:1 mapping (§9.3), making the pair the unit of scaling
+- Headless Service + client-side `round_robin` via the `dns:///` resolver.
+  **Trap:** a ClusterIP Service load-balances at L4, and gRPC multiplexes over one
+  long-lived HTTP/2 connection — without this, all traffic pins to a single pod
+- Native gRPC readiness/liveness probes (k8s 1.24+, GA 1.27), replacing the TCP
+  socket healthcheck workaround (§9.7)
+- HPA on `worker_queue_depth` rather than CPU
+- Start at **2 replicas**: ~670MB per TinyLlama Q4 pod plus context, on an 11GB box
+
+### 📋 Phase 6: vLLM Backend
+Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
+provides the seam. Brings real continuous batching (§9.8). **Blocked on a hardware
+decision:** no GPU on the current box, so this needs either a rented GPU instance or
+a CPU-backend source build. Inverts the `--processors = 1` rule (§9.9).
+
+### 📋 Phase 7: Routing Layer + Observability
+Router service (`cmd/router`) — model-aware selection, health checking, circuit
+breaker; proto already defined. Grafana dashboards, OpenTelemetry tracing, structured
+JSON logging.
+
+### 📋 Phase 8: API Gateway
 `cmd/gateway` — auth (API keys), rate limiting (token bucket), request validation, TLS termination.
-
-### 📋 Phase 7: Observability
-Prometheus metrics, Grafana dashboards, distributed tracing (OpenTelemetry), structured logging (Loki).
-
-### 📋 Phase 8: Kubernetes & Cloud
-K8s manifests, Helm chart, HPA on queue depth, GPU node pools.
 
 ---
 
 ## 8. Roadmap
 
-### Now (Phase 4)
+### Now (Phase 5 — Kubernetes)
 ```
-1. Compile and test bounded queue in worker
-2. Verify backpressure: send 200 requests → first 100 queue, rest get ResourceExhausted
-3. Build real dynamic batcher (internal/batch/)
-4. Add graceful shutdown (SIGTERM handling)
+1. Install kind + kubectl; stand up a local cluster
+2. Two-container Pod (worker + ml-service over localhost), Deployment, 2 replicas
+3. Headless Service + client-side round_robin on the frontend's dial
+   (ClusterIP + gRPC pins all traffic to one pod — must not skip this)
+4. Native gRPC readiness/liveness probes, replacing the TCP socket check
+5. HPA on worker_queue_depth
 ```
 
-### Near-term (1-2 months)
+### Next (Phase 6 — vLLM)
 ```
-1. Router service — model-aware selection, health checks, circuit breaker
-2. Prometheus metrics — queue depth, p99 latency, tokens/s
-3. Streaming responses (SSE) for LLM output
-4. Kubernetes deployment
+0. DECIDE FIRST: rented GPU instance, or CPU-backend source build?
+   No GPU on the current box — this is what blocks the phase, not the code.
+1. Add BackendType.VLLM behind the existing enum seam in inference_engine.py
+2. Raise --processors above 1 for that backend (continuous batching needs
+   many in-flight requests per replica — see §9.9)
+3. Re-measure: throughput per replica, p99 latency, tokens/s
 ```
 
 ### Longer-term
 ```
-1. API Gateway with auth and rate limiting
-2. GPU migration (vLLM replacing llama-cpp-python)
-3. Multi-modal support (image generation, audio)
-4. Agentic workflow support
+1. Router service — model-aware selection, health checks, circuit breaker
+2. Streaming responses (SSE) for LLM output
+3. API Gateway with auth and rate limiting
+4. Multi-modal support (image generation, audio)
+5. Agentic workflow support
 ```
 
 ---
@@ -478,6 +607,91 @@ Workers call `log.Fatalf` if Python ML service is not healthy after 5 retries. A
 ### 9.7 TCP Socket Healthcheck (not gRPC)
 The Docker healthcheck uses a Python socket connection rather than a gRPC channel check. Reason: `grpc.channel_ready_future` is deprecated in grpcio 1.62.0 and caused false failures. A socket check is simpler, more reliable, and avoids shell quoting issues with `CMD-SHELL`.
 
+### 9.8 No Go-Side Dynamic Batcher — Batching Belongs in the Engine
+
+**Decided 2026-09-19.** The planned dynamic batcher (`internal/batch/`) is cancelled.
+The unused `--max-batch-size` and `--max-wait-ms` flags are removed from `cmd/worker`.
+
+A dynamic batcher trades latency for throughput: it holds requests for up to
+`--max-wait-ms` so they can be submitted as one group. That trade only pays off if the
+model processes the group faster than it would process the requests one by one.
+
+**Ours does not.** `LLMInferenceEngine.generate_batch()` loops over the prompts and
+calls `generate()` once per prompt, and every `generate()` acquires `self._model_lock`.
+An 8-prompt batch is 8 sequential inferences — exactly the work of 8 separate
+`InferBatch` calls, plus the batching delay. A Go-side batcher would have added
+latency and nothing else.
+
+Real batching requires a batched forward pass inside the engine, which
+llama-cpp-python does not usefully expose. That capability is precisely what vLLM's
+continuous batching provides, so **batching returns as a property of the vLLM backend,
+not as Go orchestration code.** The `BackendType` enum in `inference_engine.py`
+already provides the seam for that swap.
+
+**Consequence to watch when vLLM lands:** the `--processors = 1` rule
+(§9.9) exists because the current engine serializes on one
+model lock. vLLM inverts it — continuous batching only pays off with many requests
+in flight per replica. `--processors` must stay a per-backend knob and must not be
+hardcoded to 1 in the Kubernetes manifests.
+
+### 9.9 `--processors` Must Equal Real ML Concurrency (currently 1)
+
+The Python ML service holds a single `llama.cpp` model instance behind a lock — one
+inference at a time per pod. Running more processor goroutines than that adds no
+throughput: the extras dequeue instantly and then block on Python's internal lock,
+which is an **invisible second queue** with no capacity limit, no fast-fail, and no
+depth metric.
+
+**Symptom if misconfigured:** `worker_queue_depth` reads near-zero while real
+end-to-end latency balloons to tens of seconds, and requests burn through
+`--ml-timeout` while sitting on that hidden lock.
+
+**Rule:** do not raise `--processors` above what the ML service can genuinely run in
+parallel without also changing the ML-side concurrency model. **This inverts under
+vLLM** — continuous batching only pays off with many requests in flight per replica,
+so keep this a per-backend knob and never hardcode `1` in the k8s manifests.
+
+### 9.10 Queue Depth Is Read, Not Tracked
+
+`BoundedQueue.Depth()` returns `len(q.ch)` directly rather than maintaining a separate
+atomic counter around each send/receive. A separate counter can transiently read `-1`
+or drift under concurrency, because there is a window between the channel operation
+and the counter update where the two disagree. Reading the channel's own length has no
+such window.
+
+Same reasoning for the gauge: `SetQueueDepthSource` registers a `GaugeFunc` that reads
+`q.Depth()` live, rather than a gauge `Inc()`/`Dec()`'d at call sites.
+
+### 9.11 Frontend Retry Is Scoped to Shed Errors Only
+
+`shouldTryNextWorker` retries only on `ResourceExhausted` (queue full) and
+`Unavailable` (worker down/restarting). Anything else — bad input, inference failure,
+model error — returns to the client immediately. Retrying those would hide real
+failures behind extra latency and misreport the actual outcome.
+
+Note this stays necessary under Kubernetes: gRPC's built-in `round_robin` balancer
+knows nothing about `ResourceExhausted`, so service discovery replaces the *selection*
+logic but not the *shed-retry* logic.
+
+### 9.12 Shutdown Ordering: Processors Must Outlive `GracefulStop`
+
+`handleShutdown` calls `GracefulStop()` (stop accepting new RPCs, wait for in-flight
+ones) **before** cancelling the processor goroutines. In-flight `Predict` handlers are
+blocked waiting on `respCh`, which only a live processor can fill. Cancelling
+processors first would strand every queued request and force every drain to hit the
+full `--drain-timeout` instead of completing normally.
+
+Corollary for deployment: the orchestrator's grace period must exceed
+`--drain-timeout` (compose uses 90s worker / 45s frontend), or the process is SIGKILLed
+mid-drain. The same constraint becomes `terminationGracePeriodSeconds` in k8s.
+
+### 9.13 Metrics Are Per-Process, Not Shared
+
+Each worker and the frontend build their own private `prometheus.Registry`
+(`newRegistry()`), served on their own `--metrics-port`. There is no global registry.
+Worker metrics carry a `worker_id` const label so a scraper hitting all three endpoints
+can tell replicas apart.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -486,31 +700,39 @@ The Docker healthcheck uses a Python socket connection rather than a gRPC channe
 - `docker compose up` starts all 7 services correctly
 - Startup ordering enforced: ml-services → workers → frontend
 - Full request chain live: `client → frontend → worker → Python ML → real LLM output`
-- Backpressure via bounded queue (code written, integration in progress)
+- Bounded queue with real backpressure — shed as `ResourceExhausted` when full
+- Frontend retries shed requests across the worker pool under one shared deadline
+- Prometheus metrics on every process (queue depth, wait, inference duration, outcomes)
+- Graceful drain on SIGTERM for both worker and frontend
 - Per-result error propagation from Python to client
+- Load-testing client (`-n`, `-c`) for exercising the shed path
 
 ### 10.2 What Is Not Yet Built
-- Dynamic batcher (workers send batch size = 1 always)
-- Graceful shutdown (SIGTERM not handled)
+- Kubernetes deployment (Phase 5 — next)
+- vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
-- Metrics and observability
-- Kubernetes deployment
+- Grafana dashboards, tracing, structured JSON logging
+- Streaming responses
+- Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
+
+**Deliberately not built:** dynamic batcher — cancelled, see §9.8.
 
 ### 10.3 Immediate Next Action
 ```
-1. Save bounded_queue.go to internal/queue/bounded_queue.go
-2. Update cmd/worker/main.go with processor goroutine pattern
-3. go build -o bin/worker ./cmd/worker/
-4. docker compose up --build
-5. Send concurrent requests to verify queue depth and backpressure
+1. Install kind + kubectl
+2. Write the two-container Pod spec (worker + ml-service over localhost)
+3. Headless Service + round_robin on the frontend dial
+4. gRPC probes, then HPA on worker_queue_depth
 ```
 
 ---
 
 ## Summary
 
-As of 2026-05-15, the full distributed stack runs with one command (`docker compose up`) and serves real TinyLlama inference end-to-end.
+As of 2026-09-19, the full distributed stack runs with one command (`docker compose up`)
+and serves real TinyLlama inference end-to-end, with bounded queues, backpressure,
+Prometheus metrics and graceful shutdown in place.
 
 **Milestone log:**
 ```
@@ -518,7 +740,10 @@ As of 2026-05-15, the full distributed stack runs with one command (`docker comp
 ✅ Phase 1 — Python ML service (TinyLlama, standalone verified)
 ✅ Phase 2 — Worker wired to Python (real inference, single process)
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
-🔨 Phase 4 — Production hardening (bounded queue in progress)
+✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
+📋 Phase 5 — Kubernetes (next)
+📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: compile and test the bounded queue, then build the dynamic batcher.
+Next: stand up a kind cluster and move the 1:1 pair into a two-container Pod.
+The dynamic batcher was evaluated and cancelled — see §9.8.

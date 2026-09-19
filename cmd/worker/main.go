@@ -50,8 +50,11 @@ var (
 	// tokens is ~30-50s per request while 128 is ~8-12s.
 	maxTokens    = flag.Int("max-tokens", 512, "Max tokens generated per request")
 	drainTimeout = flag.Duration("drain-timeout", 60*time.Second, "Max time to drain in-flight requests on shutdown")
-	maxBatchSize = flag.Int("max-batch-size", 8, "Maximum batch size")
-	maxWaitMs    = flag.Int("max-wait-ms", 20, "Maximum wait time for batch (ms)")
+	// There are deliberately no --max-batch-size / --max-wait-ms flags. Batching
+	// belongs in the inference engine, not here: the paired ML service runs
+	// prompts one at a time behind a single model lock, so grouping requests on
+	// the Go side would add the batching delay without adding throughput. See
+	// §9.8 in project_2.md.
 )
 
 func connectToMLservice(addr string) mlpb.MLServiceClient {
@@ -262,9 +265,6 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, wor
 
 func main() {
 	flag.Parse()
-
-	_ = *maxBatchSize
-	_ = *maxWaitMs
 
 	mlClient := connectToMLservice(*pythonMLAddr)
 

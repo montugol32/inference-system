@@ -110,8 +110,10 @@ cd ml && python ml_service.py \
 | `--ml-timeout` | 60s | Deadline for a single `InferBatch` call |
 | `--max-tokens` | 512 | Max tokens generated per request |
 | `--drain-timeout` | 60s | Max time to drain in-flight requests on shutdown |
-| `--max-batch-size` | 8 | Reserved for the dynamic batcher (not yet active) |
-| `--max-wait-ms` | 20 | Reserved for the dynamic batcher (not yet active) |
+
+There are no batching flags. The worker always sends `batch_size = 1` to its ML
+service by design — batching belongs in the inference engine, not in the Go layer
+(see §9.8 of `project_2.md`).
 
 ### Frontend (`cmd/frontend`)
 
