@@ -1,13 +1,14 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.0  
+**Version:** 0.5.2  
 **Status:** Active Development  
-**Documentation Date:** 2026-09-19  
+**Documentation Date:** 2026-09-24  
 **Goal:** Production-grade distributed ML inference system  
-**Current State:** Full distributed stack running in Docker. Real LLM inference verified
-end-to-end. Phase 4 (bounded queue, backpressure, Prometheus metrics, graceful shutdown)
-is complete. Next: Kubernetes, then a vLLM backend.
+**Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
+inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes) is in
+progress: cluster, two-container Pod, Deployment, and gRPC load balancing via a headless
+Service are done; probes and autoscaling are next.
 
 ---
 
@@ -61,11 +62,12 @@ Client (Go test client / curl)
         ▼
 ┌────────────────────────────────────────────┐
 │   Frontend  :8080      (metrics :9100)     │
-│   - Round-robin worker selection           │
+│   - Resolves workers via DNS (--target)    │
+│   - gRPC round_robin across all of them    │
 │   - Retries on ResourceExhausted/Unavailable│
 │   - One deadline (--request-timeout) shared │
 │     across all retry attempts               │
-│   - Sheds to client if ALL workers busy     │
+│   - Sheds to client if all attempts shed    │
 └──────────────────┬─────────────────────────┘
                    │ gRPC Predict (per attempt)
       ┌────────────┼────────────┐
@@ -93,6 +95,11 @@ Client (Go test client / curl)
 **Resilience layer (Phase 4):** workers shed load instead of queueing unboundedly, and
 the frontend routes around shed load instead of failing the client outright.
 
+**Same shape on Kubernetes (Phase 5):** each worker + ML pair is one two-container Pod
+talking over `localhost:50060`, managed by the `inference-pair` Deployment. The frontend
+reaches the pods through a headless Service, so DNS returns every pod IP and gRPC
+`round_robin` spreads requests across them (§9.14). See §6.5.
+
 ### 2.2 Docker Compose Service Map
 
 | Container | Dockerfile | Port | Paired With |
@@ -104,6 +111,10 @@ the frontend routes around shed load instead of failing the client outright.
 | worker-2 | cmd/worker/Dockerfile | 50051 (internal) | ml-service-2 |
 | worker-3 | cmd/worker/Dockerfile | 50051 (internal) | ml-service-3 |
 | frontend | cmd/frontend/Dockerfile | **8080 (external)** | all workers |
+
+**Worker discovery:** all three workers share the network alias `workers`, so Docker's
+DNS returns all three container IPs for that name. The frontend runs with
+`--target dns:///workers:50051`, the same code path as the Kubernetes headless Service.
 
 **Metrics ports:** worker-1/2/3 expose `/metrics` on host `9101`/`9102`/`9103`
 (container `9100`); frontend on host `9100`. Each process owns a private registry.
@@ -121,7 +132,7 @@ ml-service-1/2/3 start
         → gRPC Health RPC called on paired ml-service (5 retries × 2s)
         → checks both: status == "healthy" AND model_loaded == true
         → worker opens :50051
-        → frontend connects to all 3 workers
+        → frontend resolves `workers` via DNS and connects to all 3 eagerly
         → frontend opens :8080
 ```
 
@@ -130,8 +141,9 @@ ml-service-1/2/3 start
 ```text
 1.  Client sends Predict(request_id, input_text) to frontend
 2.  Frontend wraps the call in ONE shared deadline (--request-timeout, 90s default)
-3.  Frontend picks a starting worker via round-robin offset
-4.  Frontend calls worker.Predict
+3.  Frontend calls Predict on its single gRPC client; round_robin picks the next
+    connected worker (the frontend learns which one via grpc.Peer)
+4.  Worker receives the call
 5.  Worker.Predict:
       a. Wrap request as QueuedRequest, create buffered response channel
       b. queue.Enqueue() — non-blocking
@@ -147,9 +159,10 @@ ml-service-1/2/3 start
 7.  Worker.Predict receives from respCh, returns output + latency breakdown
 8.  Frontend receives result:
       - success                        → return to client, record latency
-      - ResourceExhausted/Unavailable  → retry next worker (Retries metric++)
+      - ResourceExhausted/Unavailable  → retry, up to --max-attempts (Retries metric++);
+                                         round_robin usually sends it to a different worker
       - any other error                → return to client immediately, no retry
-9.  If every worker sheds → frontend returns ResourceExhausted ("all N workers busy")
+9.  If every attempt sheds → frontend returns ResourceExhausted ("all N attempts shed")
 ```
 
 Steps 5–6 (enqueue/backpressure) and the step-8 retry loop are Phase 4 additions.
@@ -180,7 +193,7 @@ inference-system/
 │   │   ├── main.go                 # Go test client — sends Predict requests
 │   │   └── Dockerfile
 │   ├── frontend/
-│   │   ├── main.go                 # Round-robin frontend, 60s timeout, grpc.NewClient
+│   │   ├── main.go                 # DNS + gRPC round_robin frontend, shed-retry, 90s deadline
 │   │   └── Dockerfile
 │   └── worker/
 │       ├── main.go                 # gRPC worker, wired to Python ML, real inference
@@ -225,6 +238,12 @@ inference-system/
 │   └── models/
 │       └── tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf   # mounted as volume in compose
 │
+├── k8s/
+│   ├── kind-cluster.yaml           # 1 control-plane + 2 workers, /models mount, 30080→18080
+│   ├── deployment.yaml             # inference-pair: worker + ml-service Pod, 2 replicas
+│   ├── service-worker.yaml         # headless Service for the pairs (clusterIP: None)
+│   └── frontend.yaml               # frontend Deployment + NodePort Service (30080)
+│
 ├── bin/                            # built binaries (gitignored)
 ├── docker-compose.yml              # full 7-service stack
 ├── Makefile
@@ -253,10 +272,13 @@ inference-system/
 
 **Responsibilities:**
 - Accept `Predict` gRPC requests
-- Select a starting worker with round-robin (thread-safe via mutex)
-- **Retry across the worker pool on shed errors** (`ResourceExhausted`, `Unavailable`)
+- Resolve workers by DNS from one gRPC target (`--target`) and balance across all of
+  them with gRPC's `round_robin` policy (§9.14)
+- Connect to every worker at startup and never go idle (§9.15)
+- **Retry on shed errors** (`ResourceExhausted`, `Unavailable`), up to `--max-attempts`
 - Enforce **one shared deadline** across all retry attempts (`--request-timeout`, 90s)
-- Return `ResourceExhausted` to the client only when every worker sheds
+- Return `ResourceExhausted` to the client only when every attempt sheds
+- Record which worker handled each attempt (`grpc.Peer`) in the attempts metric
 - Serve Prometheus metrics on `--metrics-port`
 - Drain in-flight requests on SIGTERM (`--drain-timeout`, 30s)
 
@@ -264,7 +286,9 @@ inference-system/
 ```
 --port             int       Frontend gRPC port (default 8080)
 --metrics-port     int       HTTP port serving /metrics (default 9100)
---workers          string    Comma-separated worker addresses
+--target           string    gRPC target (default dns:///localhost:50051)
+                             k8s: dns:///inference-pair:50051   compose: dns:///workers:50051
+--max-attempts     int       Attempts per request before giving up on shed errors (default 3)
 --request-timeout  duration  Overall client deadline, across all retries (default 90s)
 --drain-timeout    duration  Max drain time on shutdown (default 30s)
 ```
@@ -272,9 +296,10 @@ inference-system/
 **What it is not yet:**
 - Not an HTTP/REST gateway (gRPC only)
 - No auth, no rate limiting
-- No health-aware routing (does not remove dead workers from pool)
 - No model-aware routing (all workers treated as identical)
-- Static worker list — no service discovery (changes under Kubernetes, see §8)
+- Does not notice new workers until a connection fails: gRPC only re-resolves DNS on
+  connection failure, so pods added by scale-up get no traffic (fix planned: worker
+  `MaxConnectionAge`, Phase 5)
 
 ---
 
@@ -475,7 +500,7 @@ python ml_service.py --port 50060 \
 ./bin/worker --port 50051 --id worker-1 --python-ml-addr localhost:50060
 
 # Terminal 3 — Frontend
-./bin/frontend --port 8080 --workers localhost:50051
+./bin/frontend --port 8080 --target dns:///localhost:50051
 
 # Terminal 4 — Test client
 ./bin/client --addr localhost:8080 --text "What is machine learning?"
@@ -487,6 +512,64 @@ python ml_service.py --port 50060 \
 make proto    # regenerate gRPC stubs from .proto files
 make build    # builds bin/worker, bin/client, bin/frontend
 ```
+
+### 6.5 Run on Kubernetes (kind) — Phase 5
+
+**One-time host setup (WSL2).** Both of these were needed on this machine before a
+cluster would start:
+
+- **cgroup v2.** Kubernetes 1.37 will not run on cgroup v1: kubelet never starts, so the
+  API server never listens and `kind create cluster` times out in `kubeadm init`. WSL's
+  5.15 kernel boots hybrid v1 even with systemd enabled. Add to `C:\Users\<you>\.wslconfig`
+  under `[wsl2]`:
+  `kernelCommandLine = cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1`, then run
+  `wsl --shutdown` from Windows. Verify with `stat -fc %T /sys/fs/cgroup/`, which should
+  print `cgroup2fs`.
+- **inotify instances.** The default of 128 is too low for a 3-node cluster.
+  `echo 'fs.inotify.max_user_instances = 512' | sudo tee /etc/sysctl.d/99-kind.conf`
+  then `sudo sysctl --system`.
+- Tools: kind v0.33.0 and kubectl v1.37.0 in `~/.local/bin` (kind's default node image
+  is `kindest/node:v1.37.0`, so client and cluster versions match).
+
+**Bring it up:**
+
+```bash
+kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image is cached
+
+# kind nodes have their own containerd and cannot see host images: build, then load.
+# Versioned tags only, never :latest — new code gets a new tag.
+docker build -t inference-worker:v0.5.0   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
+docker build -t inference-ml:v0.5.0       -f ml/Dockerfile .   # slow; or retag the compose image
+for img in inference-worker:v0.5.0 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
+  kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
+done
+
+kubectl apply -f k8s/deployment.yaml -f k8s/service-worker.yaml -f k8s/frontend.yaml
+kubectl get pods -o wide                               # one inference-pair pod per node
+
+./bin/client --addr localhost:18080 -n 4 -c 4          # expect ~2 requests per pod
+```
+
+`--nodes` skips the control-plane: it is tainted `NoSchedule`, so no app pod ever runs
+there and loading the 924MB ML image onto it is wasted.
+
+**Expected on every pair start:** the worker container restarts 2–3 times. The model
+takes ~14s to load and the worker's startup health check gives up after 5 × 2s = 10s.
+Kubernetes has no `depends_on`, so this is the crash-and-restart path working as
+designed (§9.6) until startup probes land.
+
+**kind caveats that do not carry over to cloud:**
+- Every node reports the full host's memory and CPU (3 × 12GB), but they share one
+  machine. The scheduler will overcommit; you get OOM kills rather than `Pending`.
+- The model is a `hostPath` volume backed by `extraMounts` (§9.16). All nodes share one
+  kernel page cache, so a pod's first inference is faster if another pod read the model
+  recently. On real nodes each pod pays its own cold start.
+- The first inference after a pod starts or idles for hours is slow (19–60s measured,
+  versus 7–10s warm).
+
+Tear down with `kind delete cluster --name inference`. To free RAM without deleting it:
+`kubectl scale deployment inference-pair --replicas=0`.
 
 ---
 
@@ -520,20 +603,27 @@ Go worker wired to Python ML via `InferBatch` gRPC call. Dummy reverse-string lo
 | Real dynamic batcher | ❌ Cancelled | Batching belongs in the engine — see §9.8 |
 | Structured logging (JSON) | 📋 Deferred | still stdlib `log`; folded into Phase 7 |
 
-### 📋 Phase 5: Kubernetes — NEXT
+### 🔨 Phase 5: Kubernetes — IN PROGRESS
 
 Ordered ahead of the vLLM work because it is unblocked on current hardware, while
-vLLM is not (§8). Scope:
-- `kind` cluster locally (nothing installed yet — no kubectl/kind/helm on this box)
-- Worker + ML service as a **two-container Pod** over `localhost:50060` — the natural
-  k8s expression of the 1:1 mapping (§9.3), making the pair the unit of scaling
-- Headless Service + client-side `round_robin` via the `dns:///` resolver.
-  **Trap:** a ClusterIP Service load-balances at L4, and gRPC multiplexes over one
-  long-lived HTTP/2 connection — without this, all traffic pins to a single pod
-- Native gRPC readiness/liveness probes (k8s 1.24+, GA 1.27), replacing the TCP
-  socket healthcheck workaround (§9.7)
-- HPA on `worker_queue_depth` rather than CPU
-- Start at **2 replicas**: ~670MB per TinyLlama Q4 pod plus context, on an 11GB box
+vLLM is not (§8). Run instructions in §6.5.
+
+| Task | Status | Notes |
+|------|--------|-------|
+| kind cluster: 1 control-plane + 2 workers | ✅ Done | `k8s/kind-cluster.yaml`; needed WSL cgroup v2 + inotify fixes (§6.5) |
+| Versioned images loaded into kind | ✅ Done | never `:latest`; new code gets a new tag |
+| Worker + ML as a **two-container Pod** | ✅ Done | `localhost:50060`; the k8s form of the 1:1 mapping (§9.3) |
+| Per-pod identity via downward API | ✅ Done | `POD_NAME` → `--id` → `worker_id` metric label |
+| Deployment, 2 replicas, one per node | ✅ Done | `k8s/deployment.yaml`, required pod anti-affinity |
+| Model volume | ✅ Done | `hostPath` locally, not a PVC (§9.16) |
+| Headless Service + gRPC `round_robin` | ✅ Done | `k8s/service-worker.yaml`, frontend v0.5.2 (§9.14) |
+| Eager connect, no idle channel | ✅ Done | fixes first-burst pinning (§9.15) |
+| Compose on the same discovery code path | ✅ Done | network alias `workers` |
+| Startup / readiness / liveness probes | 📋 Next | stops the 2–3 worker restarts per start; warm-up before traffic. Native gRPC probes call `grpc.health.v1`, **which the worker does not register yet** |
+| Anti-affinity `required` → `preferred` | 📋 | `required` caps the Deployment at 2 pods, which would block HPA |
+| Worker `MaxConnectionAge` | 📋 | forces periodic reconnects so the frontend re-resolves DNS and finds scaled-up pods |
+| HPA on `worker_queue_depth` | 📋 | needs Prometheus + prometheus-adapter for a custom metric |
+| Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
 
 ### 📋 Phase 6: vLLM Backend
 Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
@@ -553,15 +643,15 @@ JSON logging.
 
 ## 8. Roadmap
 
-### Now (Phase 5 — Kubernetes)
+### Now (Phase 5 — Kubernetes, remaining)
 ```
-1. Install kind + kubectl; stand up a local cluster
-2. Two-container Pod (worker + ml-service over localhost), Deployment, 2 replicas
-3. Headless Service + client-side round_robin on the frontend's dial
-   (ClusterIP + gRPC pins all traffic to one pod — must not skip this)
-4. Native gRPC readiness/liveness probes, replacing the TCP socket check
-5. HPA on worker_queue_depth
+1. Register grpc.health.v1 on the worker; add startup/readiness/liveness probes
+2. Relax pod anti-affinity from required to preferred
+3. Worker MaxConnectionAge so the frontend picks up new pods
+4. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
+5. Restructure k8s/ into Kustomize base/ + overlays/local
 ```
+Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin.
 
 ### Next (Phase 6 — vLLM)
 ```
@@ -603,6 +693,12 @@ Go's buffered channel is thread-safe by design. Non-blocking `Enqueue` via `sele
 
 ### 9.6 Fail Fast on Startup
 Workers call `log.Fatalf` if Python ML service is not healthy after 5 retries. A worker without a model is useless and should not accept traffic. Docker Compose restarts it automatically if needed.
+
+Under Kubernetes this matters more, because there is no `depends_on`: both containers
+in a Pod start at once. The model takes ~14s to load and the worker gives up after 10s,
+so every pair start shows 2–3 worker restarts before it settles. That is this decision
+working as intended (crash, get restarted, succeed once the dependency is up). The
+noise goes away with a startup probe, not by weakening the fail-fast.
 
 ### 9.7 TCP Socket Healthcheck (not gRPC)
 The Docker healthcheck uses a Python socket connection rather than a gRPC channel check. Reason: `grpc.channel_ready_future` is deprecated in grpcio 1.62.0 and caused false failures. A socket check is simpler, more reliable, and avoids shell quoting issues with `CMD-SHELL`.
@@ -692,6 +788,73 @@ Each worker and the frontend build their own private `prometheus.Registry`
 Worker metrics carry a `worker_id` const label so a scraper hitting all three endpoints
 can tell replicas apart.
 
+### 9.14 Headless Service + Client-Side `round_robin`
+
+gRPC turns a name into connections in two stages: the **resolver** turns the name into
+addresses, then the **load-balancing policy** decides which address each RPC uses.
+Balancing across pods needs both stages fixed, and each fix alone does nothing:
+
+| Setup (measured on kind, 4 concurrent requests) | Result |
+|---|---|
+| ClusterIP Service, default `pick_first` | 8/8 on one pod across two runs |
+| Headless Service, default `pick_first` | 4/0 — DNS now returns both pod IPs, but `pick_first` uses one |
+| Headless + `round_robin`, first burst into a fresh frontend | 4/0 (see §9.15) |
+| Headless + `round_robin`, channel already connected | 2/2 |
+| Headless + `round_robin` + eager connect | 2/2 on the first burst |
+
+- **Why ClusterIP fails:** kube-proxy load-balances per *connection*. gRPC sends every
+  request over one long-lived HTTP/2 connection, so kube-proxy chooses a pod once and
+  every request follows it. The virtual IP also hides the pods: DNS returns one address.
+- **Headless** (`clusterIP: None`) makes DNS return every ready pod's IP. The frontend
+  then connects to pods directly and kube-proxy is out of the request path.
+- **`round_robin`** (set with `grpc.WithDefaultServiceConfig`) opens a connection to
+  every resolved address and rotates RPCs across the ready ones.
+
+**The retry loop had to change with it.** It used to try each entry of a static worker
+list once (`attempts := pool.Size()`). With one gRPC client there is no list, so that
+would have silently become one attempt. It now retries up to `--max-attempts` on the
+same client and lets `round_robin` move each attempt on. Under concurrent load a retry
+can land on the pod that just shed it; that is acceptable because a shed is a fast-fail.
+`grpc.Peer` reports which pod served each attempt for the metrics label. Pod IPs change
+whenever a pod is replaced, so that label's cardinality grows with pod churn.
+
+Compose uses the same code path: a shared network alias `workers` makes Docker's DNS
+return all three worker IPs, like a headless Service.
+
+**Known gap:** gRPC re-resolves DNS only when a connection fails. With steady traffic
+nothing fails, so a pod added by scale-up is never discovered. Planned fix: worker-side
+`MaxConnectionAge`, which ends connections periodically so clients re-resolve.
+
+### 9.15 Connect Eagerly, Never Go Idle
+
+`grpc.NewClient` is lazy: it opens no connections until the first RPC. A frontend that
+had just started and then received a burst of 4 requests sent **all 4 to one pod**,
+reproduced twice, landing on a different pod each time. The first RPC woke the
+channel, which started connecting to both pods; `round_robin` only picks *ready*
+connections, so all waiting RPCs were released to whichever connection became ready
+first. The second became ready milliseconds later with nothing left to send.
+
+grpc-go also returns an unused channel to idle after 30 minutes by default, so the same
+thing would recur after any quiet period.
+
+**Fix (frontend v0.5.2):** `conn.Connect()` right after `NewClient` so connections come
+up at startup, and `grpc.WithIdleTimeout(0)` so they stay up. The cost is one permanently
+open connection per worker, which is negligible for a small internal pool.
+
+### 9.16 Model Volume: `hostPath` Locally, Not a PVC
+
+The model is mounted into both kind worker nodes by `extraMounts`, and the Pod uses a
+`hostPath` volume at `/models` (read-only). A PersistentVolumeClaim looked like the more
+portable choice, but a PV backed by node-local storage belongs to one node, and the two
+replicas run on different nodes. That only works with `ReadWriteMany` storage, which
+node-local storage is not.
+
+The portable design is instead: **the Pod always mounts a volume at `/models`; only the
+volume's source changes per environment.** Locally that source is `hostPath`. In cloud it
+becomes an init container that downloads the model into an `emptyDir`, or a real RWX
+volume. Baking the 638MB model into the image was rejected because every `kind load`
+would then move it.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -706,9 +869,12 @@ can tell replicas apart.
 - Graceful drain on SIGTERM for both worker and frontend
 - Per-result error propagation from Python to client
 - Load-testing client (`-n`, `-c`) for exercising the shed path
+- Local 3-node kind cluster running the full chain: worker + ML pairs as a 2-replica
+  Deployment, one per node, reached through a headless Service with gRPC `round_robin`
+- One frontend code path for both Compose and Kubernetes (DNS target)
 
 ### 10.2 What Is Not Yet Built
-- Kubernetes deployment (Phase 5 — next)
+- Kubernetes probes, autoscaling, Kustomize layout (Phase 5 — remaining, see §7)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
@@ -720,19 +886,20 @@ can tell replicas apart.
 
 ### 10.3 Immediate Next Action
 ```
-1. Install kind + kubectl
-2. Write the two-container Pod spec (worker + ml-service over localhost)
-3. Headless Service + round_robin on the frontend dial
-4. gRPC probes, then HPA on worker_queue_depth
+1. Register the standard grpc.health.v1 service on the worker
+2. Startup probe (ends the restart loop), readiness probe (warm-up before traffic),
+   liveness probe
+3. Then anti-affinity → preferred, MaxConnectionAge, HPA
 ```
 
 ---
 
 ## Summary
 
-As of 2026-09-19, the full distributed stack runs with one command (`docker compose up`)
-and serves real TinyLlama inference end-to-end, with bounded queues, backpressure,
-Prometheus metrics and graceful shutdown in place.
+As of 2026-09-24, the full distributed stack serves real TinyLlama inference end-to-end
+under Docker Compose and on a local 3-node kind cluster, with bounded queues,
+backpressure, Prometheus metrics, graceful shutdown, and gRPC load balancing across
+pods in place.
 
 **Milestone log:**
 ```
@@ -741,9 +908,10 @@ Prometheus metrics and graceful shutdown in place.
 ✅ Phase 2 — Worker wired to Python (real inference, single process)
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
-📋 Phase 5 — Kubernetes (next)
+🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery done;
+             probes and autoscaling next)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: stand up a kind cluster and move the 1:1 pair into a two-container Pod.
+Next: health service on the worker, then startup/readiness/liveness probes.
 The dynamic batcher was evaluated and cancelled — see §9.8.

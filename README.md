@@ -2,12 +2,13 @@
 
 A horizontally-scalable ML inference system: **Go** services handle orchestration (load balancing,
 queueing, backpressure, metrics), **Python** services handle model execution. The full stack runs
-under Docker Compose and serves real TinyLlama inference end-to-end.
+under Docker Compose or on a local Kubernetes (kind) cluster and serves real TinyLlama inference
+end-to-end.
 
 ```text
-Client ──gRPC──► Frontend :8080 ──gRPC──► Worker ×3 :50051 ──gRPC──► ML service ×3 :50060
-                 round-robin              bounded queue             llama-cpp-python
-                 + failover               + processor pool          TinyLlama GGUF
+Client ──gRPC──► Frontend :8080 ──gRPC──► Worker ×N :50051 ──gRPC──► ML service ×N :50060
+                 DNS + round_robin        bounded queue             llama-cpp-python
+                 + shed-retry             + processor pool          TinyLlama GGUF
 ```
 
 Each Go worker is permanently paired 1:1 with one Python ML service. Pairs share no state, so
@@ -41,7 +42,7 @@ Expect roughly 5–6s per response: that is real CPU inference, not a placeholde
 
 | Service | Port | Language | Role |
 |---------|------|----------|------|
-| `frontend` | 8080 (external) | Go | Round-robin load balancing, failover, request deadline |
+| `frontend` | 8080 (external) | Go | DNS discovery, gRPC round_robin, shed-retry, request deadline |
 | `worker-1/2/3` | 50051 | Go | Bounded queue, backpressure, processor pool, metrics |
 | `ml-service-1/2/3` | 50060 | Python | GGUF model execution via llama-cpp-python |
 
@@ -87,7 +88,7 @@ cd ml && python ml_service.py \
 ./bin/worker --port 50051 --id worker-1 --python-ml-addr localhost:50060
 
 # Terminal 3 — frontend
-./bin/frontend --port 8080 --workers localhost:50051
+./bin/frontend --port 8080 --target dns:///localhost:50051
 
 # Terminal 4 — client
 ./bin/client --addr localhost:8080 --text "What is machine learning?"
@@ -121,7 +122,8 @@ service by design — batching belongs in the inference engine, not in the Go la
 |------|---------|---------|
 | `--port` | 8080 | gRPC port |
 | `--metrics-port` | 9100 | HTTP port serving `/metrics` |
-| `--workers` | localhost:50051,50052,50053 | Comma-separated worker addresses |
+| `--target` | dns:///localhost:50051 | gRPC target; every address it resolves to is load-balanced with `round_robin` |
+| `--max-attempts` | 3 | Attempts per request when workers shed (`ResourceExhausted` / `Unavailable`) |
 | `--request-timeout` | 90s | Overall client deadline, covering all retries |
 | `--drain-timeout` | 30s | Max time to drain in-flight requests on shutdown |
 
@@ -150,10 +152,11 @@ WORKER_MAX_TOKENS=256 docker compose up       # generation length (compose defau
 ## How requests flow
 
 1. Client sends `Predict(request_id, input_text)` to the frontend.
-2. Frontend picks the next worker (round-robin) under one overall deadline.
+2. The frontend holds connections to every worker its `--target` resolves to; gRPC `round_robin`
+   picks the next one. One overall deadline covers the whole request.
 3. Worker enqueues the request; if the queue is full it returns `ResourceExhausted` immediately.
 4. Frontend treats `ResourceExhausted` (queue full) and `Unavailable` (worker down) as retryable and
-   tries the next worker; if every worker sheds, the client gets `ResourceExhausted`.
+   tries again, up to `--max-attempts`; if every attempt sheds, the client gets `ResourceExhausted`.
 5. A processor goroutine dequeues and calls `InferBatch` on the paired ML service.
 6. Python runs llama.cpp inference and returns text, token count, time, and a per-result error field.
 7. Worker propagates any per-result error as a gRPC error, otherwise returns the output with a
@@ -171,6 +174,39 @@ calls `log.Fatalf` rather than accepting traffic without a model.
 On SIGTERM a worker stops accepting new requests, drains the queue within `--drain-timeout`, then
 exits. Compose sets `stop_grace_period` above that (90s for workers) so Docker does not SIGKILL
 mid-drain.
+
+---
+
+## Running on Kubernetes (kind)
+
+The same services run on a local 3-node [kind](https://kind.sigs.k8s.io/) cluster. Each worker and
+its ML service run as one two-container Pod, and the frontend reaches the pods through a headless
+Service.
+
+```bash
+kind create cluster --config k8s/kind-cluster.yaml
+
+# kind nodes cannot see host images: build with a version tag, then load
+docker build -t inference-worker:v0.5.0   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
+docker build -t inference-ml:v0.5.0       -f ml/Dockerfile .
+for img in inference-worker:v0.5.0 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
+  kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
+done
+
+kubectl apply -f k8s/deployment.yaml -f k8s/service-worker.yaml -f k8s/frontend.yaml
+./bin/client --addr localhost:18080 -n 4 -c 4
+```
+
+The frontend is exposed on host port **18080**. On WSL2 you need cgroup v2 and a higher inotify
+limit before the cluster will start; see §6.5 of [project_2.md](project_2.md).
+
+| Manifest | Contents |
+|----------|----------|
+| `k8s/kind-cluster.yaml` | 1 control-plane + 2 workers, model directory mounted into the workers, port 30080 → 18080 |
+| `k8s/deployment.yaml` | `inference-pair`: worker + ML service Pod, 2 replicas, one per node |
+| `k8s/service-worker.yaml` | Headless Service, so DNS returns every pod IP |
+| `k8s/frontend.yaml` | Frontend Deployment + NodePort Service |
 
 ---
 
@@ -196,6 +232,7 @@ Key metrics: `worker_queue_depth`, `worker_queue_capacity`, `worker_requests_enq
 
 ```text
 cmd/            Service entry points — client, frontend, worker
+k8s/            Kubernetes manifests (kind cluster, Deployments, Services)
 internal/       Private Go packages — queue (bounded queue), metrics (Prometheus)
 proto/          gRPC contracts — inference (client↔frontend↔worker),
                 ml_service (worker↔Python), router (defined, not implemented)
@@ -208,12 +245,15 @@ bin/            Built binaries (gitignored)
 ## Status
 
 **Working:** full Docker stack, real LLM inference end-to-end, bounded queue with backpressure,
-frontend failover across workers, Prometheus metrics on all Go services, graceful shutdown with
-queue drain.
+frontend shed-retry across workers, Prometheus metrics on all Go services, graceful shutdown with
+queue drain, local Kubernetes deployment with gRPC load balancing across pods.
 
-**Not yet built:** dynamic batcher (workers always send batch size 1), router service (model-aware
-routing, circuit breakers), API gateway (auth, rate limiting, TLS), streaming responses, Kubernetes
-manifests, multi-modal support beyond LLM.
+**Not yet built:** Kubernetes probes and autoscaling, router service (model-aware routing, circuit
+breakers), API gateway (auth, rate limiting, TLS), streaming responses, multi-modal support beyond
+LLM.
+
+**Deliberately not built:** a Go-side dynamic batcher. The ML engine runs one prompt at a time, so
+batching in Go would add latency without adding throughput; see §9.8 of [project_2.md](project_2.md).
 
 See [project.md](project.md) for the target architecture and [project_2.md](project_2.md) for the
 detailed current-state writeup.

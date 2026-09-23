@@ -84,7 +84,9 @@ services:
     # Must exceed the worker's --drain-timeout, or Docker SIGKILLs mid-drain.
     stop_grace_period: 90s
     networks:
-      - inference-net
+      inference-net:
+        aliases:
+          - workers
 
   worker-2:
     build:
@@ -99,7 +101,9 @@ services:
         condition: service_healthy
     stop_grace_period: 90s
     networks:
-      - inference-net
+      inference-net:
+        aliases:
+          - workers
 
   worker-3:
     build:
@@ -114,7 +118,9 @@ services:
         condition: service_healthy
     stop_grace_period: 90s
     networks:
-      - inference-net
+      inference-net:
+        aliases:
+          - workers
 
   frontend:
     build:
@@ -125,7 +131,7 @@ services:
       # 8080 is a popular default and often already taken on a dev box.
       - "${FRONTEND_PORT:-8080}:8080"
       - "${FRONTEND_METRICS_PORT:-9100}:9100"
-    command: ["--port","8080","--metrics-port","9100","--workers","worker-1:50051,worker-2:50051,worker-3:50051"]
+    command: ["--port","8080","--metrics-port","9100","--target","dns:///workers:50051"]
     depends_on:
       - worker-1
       - worker-2

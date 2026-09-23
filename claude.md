@@ -22,7 +22,7 @@ A production-quality, containerized distributed ML inference system.
   its Python ML service. This is implemented and working — don't propose
   N:1 or shared-pool alternatives without discussing first.
 
-## Current state (last updated 2026-09-20, v0.5.0 milestone)
+## Current state (last updated 2026-09-24, v0.5.2)
 
 - Full Docker stack, 7 containers, verified live request chain:
   `client → frontend:8080 → worker-N:50051 → ml-service-N:50060 → TinyLlama → real output`
@@ -30,13 +30,20 @@ A production-quality, containerized distributed ML inference system.
   (`ResourceExhausted` when full), frontend retry-on-shed across the pool,
   Prometheus metrics on every process, graceful drain on SIGTERM, queue unit
   tests with race coverage.
-- `project_2.md` is at v0.5.0 and reflects actual (not planned) state.
+- **Phase 5 (Kubernetes) is IN PROGRESS.** A 3-node kind cluster named
+  `inference` exists (context `kind-inference`). Running: `inference-pair`
+  Deployment (worker + ML in one Pod, 2 replicas, one per node), headless
+  Service `inference-pair`, frontend v0.5.2 behind NodePort 30080 → host 18080.
+  Load balancing across pods is verified (2/2 split on the first burst).
+- `project_2.md` is at v0.5.2 and reflects actual (not planned) state.
+  Phase 5 progress table is in §7, kind run steps in §6.5.
 
 ## On the horizon (in order)
 
-1. **Kubernetes** (Phase 5 — current). kind cluster, worker+ML as a
-   two-container Pod, headless Service, gRPC probes, HPA on queue depth.
-   Nothing is installed yet: no kubectl/kind/helm on this box.
+1. **Kubernetes, remaining** (Phase 5): register `grpc.health.v1` on the
+   worker (it doesn't have it yet), then startup/readiness/liveness probes;
+   anti-affinity required → preferred; worker `MaxConnectionAge`; HPA on
+   `worker_queue_depth`; Kustomize base/overlays.
 2. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
    on this machine, so it needs a rented GPU instance or a CPU-backend source
    build. Don't start the code until that's settled.
@@ -66,11 +73,17 @@ A production-quality, containerized distributed ML inference system.
   moves the queue inside Python where it has no limit, no fast-fail and no
   metric. This rule INVERTS under vLLM — keep it a per-backend knob and never
   hardcode 1 in k8s manifests. See §9.9.
-- **gRPC + Kubernetes:** a ClusterIP Service balances at L4 and gRPC
-  multiplexes over one long-lived HTTP/2 connection, so all traffic pins to a
-  single pod. Use a headless Service + `dns:///` resolver + `round_robin`.
-  Keep the frontend's shed-retry loop regardless — `round_robin` knows nothing
-  about `ResourceExhausted`.
+- **gRPC + Kubernetes (implemented, §9.14–9.15):** the frontend takes one
+  `--target` (`dns:///inference-pair:50051` in k8s, `dns:///workers:50051` in
+  Compose via a shared network alias) and uses `round_robin`. `--workers` no
+  longer exists. Don't remove `conn.Connect()` or `WithIdleTimeout(0)`: without
+  them a fresh or idle frontend sends its whole first burst to one pod. Keep
+  the shed-retry loop — `round_robin` knows nothing about `ResourceExhausted`.
+- **Check the running image before trusting a k8s test.**
+  `kubectl get pods -o custom-columns=POD:.metadata.name,IMAGE:.spec.containers[0].image`.
+  A test once "passed" on the old image because the manifest tag was never
+  bumped. New code gets a new tag; `kubectl apply` must say `configured`,
+  not `unchanged`. Change manifests, not `kubectl set image` (drift).
 - **llama-cpp-python** needs `build-essential` and `cmake` in the Docker
   build stage (C++ compilation).
 - **Debugging style:** trace docker-compose issues methodically through
@@ -85,7 +98,11 @@ A production-quality, containerized distributed ML inference system.
 
 - Languages: Go, Python 3.11
 - Model: TinyLlama (GGUF), served via llama-cpp-python
-- Infra: Docker Compose, gRPC/protobuf, Prometheus (per-process registries)
+- Infra: Docker Compose, gRPC/protobuf, Prometheus (per-process registries),
+  kind v0.33.0 + kubectl v1.37.0 (in `~/.local/bin`)
+- WSL is configured for kind: cgroup v2 via `.wslconfig` kernelCommandLine,
+  `fs.inotify.max_user_instances=512`. kind nodes each report the full host
+  RAM, so the scheduler will overcommit — don't trust it here.
 - Metrics: workers on host 9101/2/3, frontend on 9100; key gauge is
   `worker_queue_depth` (the intended HPA signal)
 - Hardware: WSL2, 12 cores, ~11GB RAM, **no GPU**

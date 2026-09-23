@@ -1,0 +1,19 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: inference
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 18080
+        protocol: TCP
+  - role: worker
+    extraMounts:
+      - hostPath: /home/montu/inference-system/ml/models
+        containerPath: /models
+        readOnly: true
+  - role: worker
+    extraMounts:
+      - hostPath: /home/montu/inference-system/ml/models
+        containerPath: /models
+        readOnly: true
