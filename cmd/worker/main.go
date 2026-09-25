@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
@@ -38,6 +39,14 @@ var (
 	workerID     = flag.String("id", "worker-1", "worker id")
 	pythonMLAddr = flag.String("python-ml-addr", "localhost:50060", "Python ML service")
 	queueCap     = flag.Int("queue-size", 100, "Bounded queue capacity — requests beyond this are rejected")
+	// Forces clients to reconnect periodically, which makes them re-resolve DNS.
+	// Without it the frontend never discovers pods added by scale-up: gRPC only
+	// re-resolves when a connection breaks, and scaling up breaks nothing.
+	maxConnAge = flag.Duration("max-conn-age", 30*time.Second, "Close client connections after this age so clients re-resolve DNS and find new pods")
+	// Requests already running on an expiring connection get this long to finish.
+	// Must exceed the frontend's --request-timeout (90s), or a slow request can be
+	// cut off mid-inference when its connection expires.
+	maxConnAgeGrace = flag.Duration("max-conn-age-grace", 120*time.Second, "Time in-flight requests get to finish on an expiring connection; keep above the frontend's --request-timeout")
 	// Must match the paired ML service's real concurrency, which is 1: it holds a
 	// single llama.cpp model instance behind a lock. Setting this higher does not
 	// add throughput — the extra processors dequeue instantly and then block on
@@ -317,7 +326,10 @@ func main() {
 		log.Fatalf("Failed to listen : %v", err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.KeepaliveParams(keepalive.ServerParameters{
+		MaxConnectionAge:      *maxConnAge,
+		MaxConnectionAgeGrace: *maxConnAgeGrace,
+	}))
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 	hs.SetServingStatus("liveness", healthpb.HealthCheckResponse_SERVING)

@@ -1,15 +1,15 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.3  
+**Version:** 0.5.4  
 **Status:** Active Development  
-**Documentation Date:** 2026-09-25  
+**Documentation Date:** 2026-09-26  
 **Goal:** Production-grade distributed ML inference system  
 **Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
 inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes) is in
 progress: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
-Service, startup ordering, warm-up-gated readiness and liveness are done; connection
-re-balancing on scale-up and autoscaling are next.
+Service, startup ordering, warm-up-gated readiness and liveness, and discovery of
+scaled-up pods are done; autoscaling is next.
 
 ---
 
@@ -312,9 +312,9 @@ inference-system/
 - Not an HTTP/REST gateway (gRPC only)
 - No auth, no rate limiting
 - No model-aware routing (all workers treated as identical)
-- Does not notice new workers until a connection fails: gRPC only re-resolves DNS on
-  connection failure, so pods added by scale-up get no traffic (fix planned: worker
-  `MaxConnectionAge`, Phase 5)
+- Not instant at noticing new workers: a pod added by scale-up starts receiving traffic
+  up to ~60s after it becomes ready, when the worker's `--max-conn-age` recycles the
+  frontend's connections and the DNS re-resolution rate limit allows a new lookup (§9.20)
 
 ---
 
@@ -338,18 +338,23 @@ inference-system/
   inference succeeds; `"liveness"` is `SERVING` as soon as the process is up (§9.18)
 - Drain queued and in-flight work on SIGTERM (`--drain-timeout`, 60s), marking every
   health service `NOT_SERVING` first
+- Close each client connection after `--max-conn-age` so clients re-resolve DNS and
+  discover new pods (§9.20)
 
 **Flags:**
 ```
---port            int     Worker gRPC port (default 50051)
---id              string  Worker ID for logging (default "worker-1")
---python-ml-addr  string  Paired ML service address (default "localhost:50060")
---queue-size      int     Bounded queue capacity (default 100)
---metrics-port    int     HTTP port serving /metrics (default 9100)
---processors      int     Goroutines pulling from queue (default 1 — must match ML concurrency)
---ml-timeout      dur     Deadline for a single InferBatch call (default 60s)
---max-tokens      int     Max tokens generated per request (default 512)
---drain-timeout   dur     Max drain time on shutdown (default 60s)
+--port                int     Worker gRPC port (default 50051)
+--id                  string  Worker ID for logging (default "worker-1")
+--python-ml-addr      string  Paired ML service address (default "localhost:50060")
+--queue-size          int     Bounded queue capacity (default 100)
+--metrics-port        int     HTTP port serving /metrics (default 9100)
+--processors          int     Goroutines pulling from queue (default 1 — must match ML concurrency)
+--ml-timeout          dur     Deadline for a single InferBatch call (default 60s)
+--max-tokens          int     Max tokens generated per request (default 512)
+--drain-timeout       dur     Max drain time on shutdown (default 60s)
+--max-conn-age        dur     Close client connections after this age (default 30s)
+--max-conn-age-grace  dur     Time in-flight requests get to finish on an expiring connection
+                              (default 120s — must stay above the frontend's --request-timeout)
 ```
 
 **Still placeholder:**
@@ -566,10 +571,10 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
-docker build -t inference-worker:v0.5.3   -f cmd/worker/Dockerfile .
+docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
 docker build -t inference-ml:v0.5.0       -f ml/Dockerfile .   # slow; or retag the compose image
-for img in inference-worker:v0.5.3 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
+for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -667,8 +672,8 @@ vLLM is not (§8). Run instructions in §6.5.
 | Rollout one pod at a time | ✅ Done | `maxSurge: 0, maxUnavailable: 1` — no spare slot needed (§9.19) |
 | `grpc.health.v1` on the worker + warm-up | ✅ Done | worker v0.5.3 (§9.18) |
 | Readiness + liveness probes on the worker | ✅ Done | readiness waits for warm-up; liveness checks only the process |
-| Worker `MaxConnectionAge` | 📋 Next | forces periodic reconnects so the frontend re-resolves DNS and finds scaled-up pods |
-| HPA on `worker_queue_depth` | 📋 | needs Prometheus + prometheus-adapter for a custom metric |
+| Worker `MaxConnectionAge` | ✅ Done | worker v0.5.4; a scaled-up pod gets traffic within ~60s instead of never (§9.20) |
+| HPA on `worker_queue_depth` | 📋 Next | needs Prometheus + prometheus-adapter for a custom metric |
 | Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
 | ML service SIGTERM handler | 📋 | still exits 143 on SIGTERM (§4.4) |
 | Cancellable generation | 📋 | abandoned generations hold the model lock (§4.4) |
@@ -693,13 +698,13 @@ JSON logging.
 
 ### Now (Phase 5 — Kubernetes, remaining)
 ```
-1. Worker MaxConnectionAge so the frontend picks up new pods
-2. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
-3. Restructure k8s/ into Kustomize base/ + overlays/local
-4. ML service: SIGTERM handler, cancellable generation
+1. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
+2. Restructure k8s/ into Kustomize base/ + overlays/local
+3. ML service: SIGTERM handler, cancellable generation
 ```
 Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin,
-native-sidecar startup ordering, warm-up-gated readiness, liveness.
+native-sidecar startup ordering, warm-up-gated readiness, liveness, discovery of
+scaled-up pods (MaxConnectionAge).
 
 ### Next (Phase 6 — vLLM)
 ```
@@ -871,9 +876,8 @@ whenever a pod is replaced, so that label's cardinality grows with pod churn.
 Compose uses the same code path: a shared network alias `workers` makes Docker's DNS
 return all three worker IPs, like a headless Service.
 
-**Known gap:** gRPC re-resolves DNS only when a connection fails. With steady traffic
-nothing fails, so a pod added by scale-up is never discovered. Planned fix: worker-side
-`MaxConnectionAge`, which ends connections periodically so clients re-resolve.
+gRPC re-resolves DNS only when a connection breaks, so on its own this setup never
+discovers a pod added by scale-up. That gap is closed by §9.20.
 
 ### 9.15 Connect Eagerly, Never Go Idle
 
@@ -986,6 +990,39 @@ Current settings:
   in mind: with GPUs, a surge pod needs a spare GPU that usually doesn't exist, so it
   would sit `Pending` and deadlock the rollout the same way.
 
+### 9.20 Worker `MaxConnectionAge`: How the Frontend Finds New Pods
+
+gRPC's DNS resolver doesn't poll. It looks the name up again only when a connection
+breaks. Rollouts break connections (old pods die), so the frontend kept up with them.
+Scale-up breaks nothing, so a new pod was never discovered. Measured before the fix: a
+third pod was ready and in DNS for 3h40m and the frontend never sent it a request,
+while 6 requests queued on the other two (42.5s for the batch).
+
+**Fix (worker v0.5.4):** the worker's gRPC server sets
+`keepalive.ServerParameters{MaxConnectionAge, MaxConnectionAgeGrace}`. When a client
+connection reaches `--max-conn-age` (30s, with ±10% jitter added by gRPC so connections
+don't all expire together), the worker sends an HTTP/2 GOAWAY. The frontend stops
+sending new requests on that connection, reconnects, and the lost connection makes it
+re-resolve DNS, which is when a new pod appears.
+
+- **Discovery takes up to ~60s, not zero.** 30s of connection age, plus the DNS
+  resolver's own limit of one re-resolution per 30s. Measured: the frontend held a
+  connection to the new pod ~2m45s after it became ready, and all three frontend
+  connections had new source ports within 45s. A load test run 2s after the new pod
+  became ready still missed it; the same test after discovery split 2/2/2 and took
+  25.2s instead of 42.5s. For HPA this delay is fine: autoscaling reacts to load that
+  builds over minutes.
+- **`--max-conn-age-grace` (120s) must stay above the frontend's `--request-timeout`
+  (90s).** It is how long requests already running on an expiring connection get to
+  finish. If it were shorter, a slow inference could be cut off mid-way when its
+  connection expired.
+- The cost is one TCP + HTTP/2 handshake per worker every ~30s inside the cluster,
+  negligible next to a multi-second inference.
+
+Both settings are flags, and their comments state the constraints, because the failure
+mode of "tuning" them badly is silent: a long max age just quietly stops scale-up from
+helping.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1006,10 +1043,11 @@ Current settings:
 - Pod startup in the right order with no restarts (native sidecar); pods receive traffic
   only after a warm-up inference; liveness independent of the model; one-at-a-time
   rollouts that wait for warm pods
+- Pods added by scaling up start receiving traffic within ~60s, with no restart of the
+  frontend
 
 ### 10.2 What Is Not Yet Built
-- Connection re-balancing on scale-up, autoscaling, Kustomize layout (Phase 5 —
-  remaining, see §7)
+- Autoscaling, Kustomize layout (Phase 5 — remaining, see §7)
 - ML service SIGTERM handling and cancellable generation (§4.4)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
@@ -1022,19 +1060,20 @@ Current settings:
 
 ### 10.3 Immediate Next Action
 ```
-1. Worker MaxConnectionAge (keepalive.ServerParameters) so the frontend re-resolves
-   DNS periodically and picks up pods added by scale-up
-2. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
+1. Install Prometheus and have it scrape the worker pods' /metrics
+2. Install prometheus-adapter to expose worker_queue_depth as a custom metric
+3. HorizontalPodAutoscaler on inference-pair driven by that metric
 ```
 
 ---
 
 ## Summary
 
-As of 2026-09-25, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-09-26, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
 backpressure, Prometheus metrics, graceful shutdown, gRPC load balancing across pods,
-ordered pod startup and shutdown, and warm-up-gated readiness in place.
+ordered pod startup and shutdown, warm-up-gated readiness, and automatic discovery of
+scaled-up pods in place.
 
 **Milestone log:**
 ```
@@ -1044,9 +1083,9 @@ ordered pod startup and shutdown, and warm-up-gated readiness in place.
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
 🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
-             ordering, probes done; re-balancing and autoscaling next)
+             ordering, probes, scale-up discovery done; autoscaling next)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: worker MaxConnectionAge, then HPA on queue depth.
+Next: Prometheus + prometheus-adapter, then HPA on queue depth.
 The dynamic batcher was evaluated and cancelled — see §9.8.

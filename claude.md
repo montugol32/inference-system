@@ -22,7 +22,7 @@ A production-quality, containerized distributed ML inference system.
   its Python ML service. This is implemented and working — don't propose
   N:1 or shared-pool alternatives without discussing first.
 
-## Current state (last updated 2026-09-25, v0.5.3)
+## Current state (last updated 2026-09-26, v0.5.4)
 
 - Full Docker stack, 7 containers, verified live request chain:
   `client → frontend:8080 → worker-N:50051 → ml-service-N:50060 → TinyLlama → real output`
@@ -32,19 +32,19 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is IN PROGRESS.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker v0.5.3 + ML as a native sidecar, 2 replicas spread across
+  Deployment (worker v0.5.4 + ML as a native sidecar, 2 replicas spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
   frontend v0.5.2 behind NodePort 30080 → host 18080. Load balancing across
   pods is verified; pods start with 0 restarts and only get traffic after a
-  warm-up inference.
-- `project_2.md` is at v0.5.3 and reflects actual (not planned) state.
-  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.19.
+  warm-up inference; scaled-up pods are discovered by the frontend.
+- `project_2.md` is at v0.5.4 and reflects actual (not planned) state.
+  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.20.
 
 ## On the horizon (in order)
 
-1. **Kubernetes, remaining** (Phase 5): worker `MaxConnectionAge` (next);
-   Prometheus + prometheus-adapter and HPA on `worker_queue_depth`; Kustomize
-   base/overlays; ML service SIGTERM handler and cancellable generation.
+1. **Kubernetes, remaining** (Phase 5): Prometheus + prometheus-adapter and HPA
+   on `worker_queue_depth` (next); Kustomize base/overlays; ML service SIGTERM
+   handler and cancellable generation.
 2. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
    on this machine, so it needs a rented GPU instance or a CPU-backend source
    build. Don't start the code until that's settled.
@@ -88,6 +88,11 @@ A production-quality, containerized distributed ML inference system.
 - **Rollouts (§9.19):** `maxSurge: 0, maxUnavailable: 1` and `preferred`
   anti-affinity are deliberate. `required` + surge deadlocked a rollout, and
   surge needs spare capacity that GPU clusters won't have in Phase 6.
+- **New pods take up to ~60s to get traffic (§9.20).** The worker's
+  `--max-conn-age` (30s) makes the frontend reconnect and re-resolve DNS, and
+  gRPC limits re-resolution to once per 30s. A load test run right after
+  scaling up will show the new pod idle — wait ~60s after it's `2/2`. Keep
+  `--max-conn-age-grace` above the frontend's `--request-timeout`.
 - **Validate manifests with `kubectl apply --dry-run=server`** before a real
   apply; it checks against the live API schema without changing anything.
 - **First-inference latency on this laptop is unreliable** (19–83s cold vs

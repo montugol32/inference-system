@@ -69,7 +69,7 @@ spec:
 
       containers:
         - name: worker
-          image: inference-worker:v0.5.3
+          image: inference-worker:v0.5.4
           imagePullPolicy: IfNotPresent
           args:
             - "--port"
