@@ -1,14 +1,15 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.2  
+**Version:** 0.5.3  
 **Status:** Active Development  
-**Documentation Date:** 2026-09-24  
+**Documentation Date:** 2026-09-25  
 **Goal:** Production-grade distributed ML inference system  
 **Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
 inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes) is in
-progress: cluster, two-container Pod, Deployment, and gRPC load balancing via a headless
-Service are done; probes and autoscaling are next.
+progress: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
+Service, startup ordering, warm-up-gated readiness and liveness are done; connection
+re-balancing on scale-up and autoscaling are next.
 
 ---
 
@@ -96,9 +97,11 @@ Client (Go test client / curl)
 the frontend routes around shed load instead of failing the client outright.
 
 **Same shape on Kubernetes (Phase 5):** each worker + ML pair is one two-container Pod
-talking over `localhost:50060`, managed by the `inference-pair` Deployment. The frontend
-reaches the pods through a headless Service, so DNS returns every pod IP and gRPC
-`round_robin` spreads requests across them (§9.14). See §6.5.
+talking over `localhost:50060`, managed by the `inference-pair` Deployment. The ML
+service runs as a native sidecar, so it starts before the worker and stops after it
+(§9.17). A pod only receives traffic once its worker has run a warm-up inference
+(§9.18). The frontend reaches the pods through a headless Service, so DNS returns every
+ready pod IP and gRPC `round_robin` spreads requests across them (§9.14). See §6.5.
 
 ### 2.2 Docker Compose Service Map
 
@@ -134,6 +137,18 @@ ml-service-1/2/3 start
         → worker opens :50051
         → frontend resolves `workers` via DNS and connects to all 3 eagerly
         → frontend opens :8080
+```
+
+On Kubernetes the same order is enforced inside each Pod instead of by `depends_on`:
+
+```text
+ml-service sidecar starts
+    → startupProbe: TCP :50060 accepts connections (only happens after the model loads)
+    → worker container starts
+        → Health RPC to localhost:50060 passes on attempt 1
+        → worker serves gRPC; grpc.health.v1 "liveness" = SERVING, "" = NOT_SERVING
+        → warm-up inference (1 token) runs
+        → "" = SERVING → readinessProbe passes → pod IP appears in headless DNS
 ```
 
 ### 2.4 Current Request Lifecycle
@@ -240,7 +255,7 @@ inference-system/
 │
 ├── k8s/
 │   ├── kind-cluster.yaml           # 1 control-plane + 2 workers, /models mount, 30080→18080
-│   ├── deployment.yaml             # inference-pair: worker + ml-service Pod, 2 replicas
+│   ├── deployment.yaml             # inference-pair: worker + ML sidecar Pod, probes, 2 replicas
 │   ├── service-worker.yaml         # headless Service for the pairs (clusterIP: None)
 │   └── frontend.yaml               # frontend Deployment + NodePort Service (30080)
 │
@@ -318,7 +333,11 @@ inference-system/
 - Check `InferResult.error` per result — propagate as gRPC error
 - Return real model output with latency breakdown
 - Serve Prometheus metrics on `--metrics-port`
-- Drain queued and in-flight work on SIGTERM (`--drain-timeout`, 60s)
+- Serve the standard `grpc.health.v1` service on its gRPC port, with two names:
+  `""` (readiness) starts `NOT_SERVING` and flips to `SERVING` after a one-token warm-up
+  inference succeeds; `"liveness"` is `SERVING` as soon as the process is up (§9.18)
+- Drain queued and in-flight work on SIGTERM (`--drain-timeout`, 60s), marking every
+  health service `NOT_SERVING` first
 
 **Flags:**
 ```
@@ -354,7 +373,16 @@ is no dynamic batcher and no `--max-batch-size` / `--max-wait-ms` flag — see �
 **Deployment:**
 - Built from `ml/Dockerfile` (python:3.11-slim + build-essential + cmake for llama-cpp compile)
 - GGUF model mounted as read-only volume: `./ml/models:/models:ro`
-- One container per worker (1:1 mapping)
+- One container per worker (1:1 mapping); on Kubernetes it is a native sidecar (§9.17)
+
+**Known gaps:**
+- No SIGTERM handler: `serve()` only catches `KeyboardInterrupt`, so SIGTERM kills the
+  process at once (exit 143). The sidecar ordering means this now happens after the
+  worker has drained, but the shutdown itself is still abrupt.
+- Generation can't be cancelled. `InferBatch` checks `context.is_active()` only before
+  inference starts. When a caller gives up mid-generation, llama.cpp keeps going and holds
+  the model lock; the next request then waits for work nobody will read (measured 14–21s
+  on kind).
 
 ---
 
@@ -538,10 +566,10 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
-docker build -t inference-worker:v0.5.0   -f cmd/worker/Dockerfile .
+docker build -t inference-worker:v0.5.3   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
 docker build -t inference-ml:v0.5.0       -f ml/Dockerfile .   # slow; or retag the compose image
-for img in inference-worker:v0.5.0 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
+for img in inference-worker:v0.5.3 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -554,19 +582,33 @@ kubectl get pods -o wide                               # one inference-pair pod 
 `--nodes` skips the control-plane: it is tainted `NoSchedule`, so no app pod ever runs
 there and loading the 924MB ML image onto it is wasted.
 
-**Expected on every pair start:** the worker container restarts 2–3 times. The model
-takes ~14s to load and the worker's startup health check gives up after 5 × 2s = 10s.
-Kubernetes has no `depends_on`, so this is the crash-and-restart path working as
-designed (§9.6) until startup probes land.
+**What a pod start looks like** (`kubectl get pods -w`): `Init:0/1` while the ML sidecar
+loads the model, then `PodInitializing`, then `1/2 Running` while the worker runs its
+warm-up inference, then `2/2`. Restarts should stay at 0. A cold warm-up has measured
+37.6s; with the model already in the page cache it is a few seconds.
+
+**Rollouts replace one pod at a time** (`maxSurge: 0, maxUnavailable: 1`, §9.19), and
+each new pod must be warm before the next old pod is removed. Capacity drops to one
+pod for the duration of each warm-up.
 
 **kind caveats that do not carry over to cloud:**
 - Every node reports the full host's memory and CPU (3 × 12GB), but they share one
   machine. The scheduler will overcommit; you get OOM kills rather than `Pending`.
 - The model is a `hostPath` volume backed by `extraMounts` (§9.16). All nodes share one
-  kernel page cache, so a pod's first inference is faster if another pod read the model
-  recently. On real nodes each pod pays its own cold start.
-- The first inference after a pod starts or idles for hours is slow (19–60s measured,
-  versus 7–10s warm).
+  kernel page cache, so a pod's model load and warm-up are faster if another pod read
+  the model recently. On real nodes each pod pays its own cold start.
+- **First-inference latency on this machine is unreliable.** Cold first inferences have
+  measured 19–83s, against 7–15s warm, and a pod that passed warm-up has later served
+  its first real request at cold speed (60–68s) four minutes afterwards. Measured on
+  2026-09-25: Linux kept the model 100% in page cache through 6 idle minutes, but Windows
+  was badly overcommitted — 15.7GB physical RAM, 1.1GB free, and the WSL VM holding
+  11.7GB of memory with only 3.0GB of it in physical RAM (the rest in the Windows
+  pagefile). Windows paging the VM's memory is the most likely cause, but a direct
+  re-test after 13 idle minutes ran at normal speed, so it is not proven. Linux cannot
+  see this paging: no major faults are recorded. Trust relative comparisons (pinned vs
+  balanced) on this box, not absolute first-request latency. To reduce it: close heavy
+  Windows apps, stop idle containers (`docker stop open-webui`), or lower `memory=` in
+  `.wslconfig` (at the cost of Linux evicting pages itself).
 
 Tear down with `kind delete cluster --name inference`. To free RAM without deleting it:
 `kubectl scale deployment inference-pair --replicas=0`.
@@ -619,11 +661,17 @@ vLLM is not (§8). Run instructions in §6.5.
 | Headless Service + gRPC `round_robin` | ✅ Done | `k8s/service-worker.yaml`, frontend v0.5.2 (§9.14) |
 | Eager connect, no idle channel | ✅ Done | fixes first-burst pinning (§9.15) |
 | Compose on the same discovery code path | ✅ Done | network alias `workers` |
-| Startup / readiness / liveness probes | 📋 Next | stops the 2–3 worker restarts per start; warm-up before traffic. Native gRPC probes call `grpc.health.v1`, **which the worker does not register yet** |
-| Anti-affinity `required` → `preferred` | 📋 | `required` caps the Deployment at 2 pods, which would block HPA |
-| Worker `MaxConnectionAge` | 📋 | forces periodic reconnects so the frontend re-resolves DNS and finds scaled-up pods |
+| ML service as a native sidecar | ✅ Done | worker waits for the model: 0 restarts per start (was 2–3); ML stops after the worker drains (§9.17) |
+| `terminationGracePeriodSeconds: 90` | ✅ Done | default 30s was shorter than the worker's 60s drain |
+| Anti-affinity `required` → `preferred` | ✅ Done | `required` blocked the rollout outright (§9.19) |
+| Rollout one pod at a time | ✅ Done | `maxSurge: 0, maxUnavailable: 1` — no spare slot needed (§9.19) |
+| `grpc.health.v1` on the worker + warm-up | ✅ Done | worker v0.5.3 (§9.18) |
+| Readiness + liveness probes on the worker | ✅ Done | readiness waits for warm-up; liveness checks only the process |
+| Worker `MaxConnectionAge` | 📋 Next | forces periodic reconnects so the frontend re-resolves DNS and finds scaled-up pods |
 | HPA on `worker_queue_depth` | 📋 | needs Prometheus + prometheus-adapter for a custom metric |
 | Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
+| ML service SIGTERM handler | 📋 | still exits 143 on SIGTERM (§4.4) |
+| Cancellable generation | 📋 | abandoned generations hold the model lock (§4.4) |
 
 ### 📋 Phase 6: vLLM Backend
 Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
@@ -645,13 +693,13 @@ JSON logging.
 
 ### Now (Phase 5 — Kubernetes, remaining)
 ```
-1. Register grpc.health.v1 on the worker; add startup/readiness/liveness probes
-2. Relax pod anti-affinity from required to preferred
-3. Worker MaxConnectionAge so the frontend picks up new pods
-4. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
-5. Restructure k8s/ into Kustomize base/ + overlays/local
+1. Worker MaxConnectionAge so the frontend picks up new pods
+2. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
+3. Restructure k8s/ into Kustomize base/ + overlays/local
+4. ML service: SIGTERM handler, cancellable generation
 ```
-Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin.
+Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin,
+native-sidecar startup ordering, warm-up-gated readiness, liveness.
 
 ### Next (Phase 6 — vLLM)
 ```
@@ -694,11 +742,13 @@ Go's buffered channel is thread-safe by design. Non-blocking `Enqueue` via `sele
 ### 9.6 Fail Fast on Startup
 Workers call `log.Fatalf` if Python ML service is not healthy after 5 retries. A worker without a model is useless and should not accept traffic. Docker Compose restarts it automatically if needed.
 
-Under Kubernetes this matters more, because there is no `depends_on`: both containers
-in a Pod start at once. The model takes ~14s to load and the worker gives up after 10s,
-so every pair start shows 2–3 worker restarts before it settles. That is this decision
-working as intended (crash, get restarted, succeed once the dependency is up). The
-noise goes away with a startup probe, not by weakening the fail-fast.
+Under Kubernetes, ordinary containers in a Pod all start at once. With the ML service
+as an ordinary container, the model took ~14s to load while the worker gave up after
+10s, so every pair start showed 2–3 worker restarts before it settled. That was this
+decision working as intended (crash, get restarted, succeed once the dependency is up).
+The fix was ordering, not weakening the fail-fast: the ML service is now a native
+sidecar, so the worker only starts after the model is loaded (§9.17). Restarts per
+start went from 2–3 to 0.
 
 ### 9.7 TCP Socket Healthcheck (not gRPC)
 The Docker healthcheck uses a Python socket connection rather than a gRPC channel check. Reason: `grpc.channel_ready_future` is deprecated in grpcio 1.62.0 and caused false failures. A socket check is simpler, more reliable, and avoids shell quoting issues with `CMD-SHELL`.
@@ -855,6 +905,87 @@ becomes an init container that downloads the model into an `emptyDir`, or a real
 volume. Baking the 638MB model into the image was rejected because every `kind load`
 would then move it.
 
+### 9.17 ML Service as a Native Sidecar
+
+The ML service is listed under `initContainers` with `restartPolicy: Always`, which
+makes it a **native sidecar** rather than a run-once init container. Kubernetes then:
+
+1. **Starts it first** and waits for its `startupProbe` before starting the worker —
+   the Pod-level equivalent of Compose's `depends_on: service_healthy`.
+2. **Keeps it running** alongside the worker.
+3. **Stops it after** the worker on termination.
+
+Point 1 removed the 2–3 worker restarts per pod start (§9.6). Point 3 fixes a
+shutdown bug: as ordinary containers, both got SIGTERM at the same moment, and the
+ML service (no SIGTERM handler) died while the worker was still draining requests
+through it. Compose had hidden this by stopping services in reverse dependency order.
+
+The startupProbe is a plain TCP check on 50060. That is a correct "model loaded"
+signal only because `ml_service.py` builds `MLService(...)` — which loads the model —
+before it binds the port. If that order ever changes, this probe becomes wrong.
+
+A terminated pod's status is decided by its main containers only, so the sidecar's
+exit 143 no longer shows the pod as `Error`; it shows `Completed` because the worker
+exits 0 after draining. `terminationGracePeriodSeconds: 90` covers the worker's 60s
+drain plus the sidecar's shutdown; the 30s default would have cut the drain short.
+
+### 9.18 Readiness Means Warm; Liveness Means Alive
+
+The worker serves `grpc.health.v1`, which Kubernetes' `grpc:` probes call, with two
+service names answering two different questions:
+
+| Name | Question | Probe | `SERVING` when |
+|---|---|---|---|
+| `""` | Should this pod get traffic? | readiness | a one-token warm-up inference succeeds |
+| `"liveness"` | Is the Go process responsive? | liveness | immediately at startup |
+
+- **Warm-up, not just "started".** A pod that has loaded its model can still take
+  19–83s on its first inference. Before this change, a rollout sent real requests to
+  cold pods, which timed out. One token is enough: generating it runs a full forward
+  pass, which touches every weight. Warm-up has its own 180s timeout and retries every
+  5s until it succeeds.
+- **Liveness must not depend on warm-up or on the ML service.** If it did, a slow cold
+  start would get the worker killed and restarted, which restarts the cold start —
+  forever. Liveness answers only "is this process alive".
+- `health.NewServer()` starts `""` as `SERVING`, so the code sets it to `NOT_SERVING`
+  explicitly before registering; without that the probe would pass before warm-up.
+- On SIGTERM the worker calls `hs.Shutdown()`, which marks every service
+  `NOT_SERVING` and **ignores later updates**, so a warm-up that finishes during
+  shutdown cannot mark a terminating pod ready again. It also flips `liveness`, which is
+  harmless because the kubelet stops liveness probes once a pod is being deleted.
+- Readiness is a gate, not a guarantee. It can't detect that a ready pod has gone cold
+  again later (see the WSL caveat in §6.5).
+
+With readiness gating, a rollout now waits for each new pod to be *warm* before
+removing the next old one: a cold pod was held at `1/2` for 37.6s, and no request
+reached it until it was ready.
+
+### 9.19 Rollout Strategy and Anti-Affinity
+
+The first version used `requiredDuringScheduling` anti-affinity (one pod per node) with
+the default rolling update (`maxSurge: 1, maxUnavailable: 0`). The first rollout
+deadlocked: the surge pod needed a node without an `inference-pair` pod, both worker
+nodes had one, and the old pods could not be removed until the new pod was ready.
+Two lessons from getting out of it:
+
+- **Anti-affinity is checked in both directions.** Switching the template to
+  `preferred` did not unblock the rollout, because the *running* pods still carried
+  `required` and the scheduler refused to place the new pod next to them ("didn't
+  satisfy existing pods anti-affinity rules"). Running pods keep the spec they were
+  created with.
+- **Terminating pods still count.** A new pod created while an old `required` pod was
+  still terminating had only one legal node, so both new pods landed on the same node.
+  Deleting one fixed it; the replacement preferred the empty node.
+
+Current settings:
+- **`preferred` anti-affinity (weight 100).** Spreads pods when possible and never
+  blocks scheduling; `required` would also cap the Deployment at 2 pods, which HPA
+  can't work with.
+- **`maxSurge: 0, maxUnavailable: 1`.** Replace one pod at a time instead of adding a
+  spare first. The cost is a capacity dip during each pod's warm-up. Chosen with Phase 6
+  in mind: with GPUs, a surge pod needs a spare GPU that usually doesn't exist, so it
+  would sit `Pending` and deadlock the rollout the same way.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -872,9 +1003,14 @@ would then move it.
 - Local 3-node kind cluster running the full chain: worker + ML pairs as a 2-replica
   Deployment, one per node, reached through a headless Service with gRPC `round_robin`
 - One frontend code path for both Compose and Kubernetes (DNS target)
+- Pod startup in the right order with no restarts (native sidecar); pods receive traffic
+  only after a warm-up inference; liveness independent of the model; one-at-a-time
+  rollouts that wait for warm pods
 
 ### 10.2 What Is Not Yet Built
-- Kubernetes probes, autoscaling, Kustomize layout (Phase 5 — remaining, see §7)
+- Connection re-balancing on scale-up, autoscaling, Kustomize layout (Phase 5 —
+  remaining, see §7)
+- ML service SIGTERM handling and cancellable generation (§4.4)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
@@ -886,20 +1022,19 @@ would then move it.
 
 ### 10.3 Immediate Next Action
 ```
-1. Register the standard grpc.health.v1 service on the worker
-2. Startup probe (ends the restart loop), readiness probe (warm-up before traffic),
-   liveness probe
-3. Then anti-affinity → preferred, MaxConnectionAge, HPA
+1. Worker MaxConnectionAge (keepalive.ServerParameters) so the frontend re-resolves
+   DNS periodically and picks up pods added by scale-up
+2. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
 ```
 
 ---
 
 ## Summary
 
-As of 2026-09-24, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-09-25, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
-backpressure, Prometheus metrics, graceful shutdown, and gRPC load balancing across
-pods in place.
+backpressure, Prometheus metrics, graceful shutdown, gRPC load balancing across pods,
+ordered pod startup and shutdown, and warm-up-gated readiness in place.
 
 **Milestone log:**
 ```
@@ -908,10 +1043,10 @@ pods in place.
 ✅ Phase 2 — Worker wired to Python (real inference, single process)
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
-🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery done;
-             probes and autoscaling next)
+🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
+             ordering, probes done; re-balancing and autoscaling next)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: health service on the worker, then startup/readiness/liveness probes.
+Next: worker MaxConnectionAge, then HPA on queue depth.
 The dynamic batcher was evaluated and cancelled — see §9.8.

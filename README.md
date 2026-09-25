@@ -187,10 +187,10 @@ Service.
 kind create cluster --config k8s/kind-cluster.yaml
 
 # kind nodes cannot see host images: build with a version tag, then load
-docker build -t inference-worker:v0.5.0   -f cmd/worker/Dockerfile .
+docker build -t inference-worker:v0.5.3   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
 docker build -t inference-ml:v0.5.0       -f ml/Dockerfile .
-for img in inference-worker:v0.5.0 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
+for img in inference-worker:v0.5.3 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -201,10 +201,14 @@ kubectl apply -f k8s/deployment.yaml -f k8s/service-worker.yaml -f k8s/frontend.
 The frontend is exposed on host port **18080**. On WSL2 you need cgroup v2 and a higher inotify
 limit before the cluster will start; see §6.5 of [project_2.md](project_2.md).
 
+Each pod starts in a fixed order: the ML service runs as a native sidecar and the worker waits for
+its model to load, then the worker runs one warm-up inference before its readiness probe passes. A
+new pod shows `1/2` during warm-up and only receives traffic once it reaches `2/2`.
+
 | Manifest | Contents |
 |----------|----------|
 | `k8s/kind-cluster.yaml` | 1 control-plane + 2 workers, model directory mounted into the workers, port 30080 → 18080 |
-| `k8s/deployment.yaml` | `inference-pair`: worker + ML service Pod, 2 replicas, one per node |
+| `k8s/deployment.yaml` | `inference-pair`: worker + ML sidecar Pod, 2 replicas spread across nodes, gRPC readiness/liveness probes, one-at-a-time rollouts |
 | `k8s/service-worker.yaml` | Headless Service, so DNS returns every pod IP |
 | `k8s/frontend.yaml` | Frontend Deployment + NodePort Service |
 
@@ -246,11 +250,11 @@ bin/            Built binaries (gitignored)
 
 **Working:** full Docker stack, real LLM inference end-to-end, bounded queue with backpressure,
 frontend shed-retry across workers, Prometheus metrics on all Go services, graceful shutdown with
-queue drain, local Kubernetes deployment with gRPC load balancing across pods.
+queue drain, local Kubernetes deployment with gRPC load balancing across pods, ordered pod startup,
+and warm-up-gated readiness probes.
 
-**Not yet built:** Kubernetes probes and autoscaling, router service (model-aware routing, circuit
-breakers), API gateway (auth, rate limiting, TLS), streaming responses, multi-modal support beyond
-LLM.
+**Not yet built:** Kubernetes autoscaling, router service (model-aware routing, circuit breakers),
+API gateway (auth, rate limiting, TLS), streaming responses, multi-modal support beyond LLM.
 
 **Deliberately not built:** a Go-side dynamic batcher. The ML engine runs one prompt at a time, so
 batching in Go would add latency without adding throughput; see §9.8 of [project_2.md](project_2.md).

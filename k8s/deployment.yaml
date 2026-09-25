@@ -4,6 +4,11 @@ metadata:
   name: inference-pair
 spec:
   replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: inference-pair
@@ -14,21 +19,25 @@ spec:
     spec:
       affinity:
         podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector:
-                matchLabels:
-                  app: inference-pair
-              topologyKey: kubernetes.io/hostname
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: inference-pair
+                topologyKey: kubernetes.io/hostname
 
       volumes:
         - name: model
           hostPath:
             path: /models
             type: Directory
+      terminationGracePeriodSeconds: 90
 
-      containers:
+      initContainers:
         - name: ml-service
           image: inference-ml:v0.5.0
+          restartPolicy: Always
           imagePullPolicy: IfNotPresent
           args:
             - "python"
@@ -52,9 +61,15 @@ spec:
             limits:
               memory: "2Gi"
               cpu: "2"
+          startupProbe:
+            tcpSocket:
+              port: 50060
+            periodSeconds: 2
+            failureThreshold: 60
 
+      containers:
         - name: worker
-          image: inference-worker:v0.5.0
+          image: inference-worker:v0.5.3
           imagePullPolicy: IfNotPresent
           args:
             - "--port"
@@ -86,3 +101,13 @@ spec:
             limits:
               memory: "256Mi"
               cpu: "500m"
+          readinessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 5
+          livenessProbe:
+            grpc:
+              port: 50051
+              service: liveness
+            periodSeconds: 10
+            failureThreshold: 3

@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
 
@@ -255,6 +257,34 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, wor
 	}
 }
 
+func warmUp(mlClient mlpb.MLServiceClient, hs *health.Server) {
+	const timeout = 180 * time.Second
+	const retryDelay = 5 * time.Second
+	for attempt := 1; ; attempt++ {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		resp, err := mlClient.InferBatch(ctx, &mlpb.InferBatchRequest{
+			Prompts:   []string{"Hello"},
+			MaxTokens: 1,
+			BatchId:   "warmup",
+		})
+		cancel()
+		took := time.Since(start).Round(time.Millisecond)
+
+		switch {
+		case err != nil:
+			log.Printf("[warmup] attempt %d failed after %v: %v", attempt, took, err)
+		case len(resp.Result) == 0 || resp.Result[0].Error != "":
+			log.Printf("[warmup] attempt %d: model returned no usable result err:%v", attempt, resp.Result[0].Error)
+		default:
+			log.Printf("[warmup] done in %v (attempt %d) — marking ready", took, attempt)
+			hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+			return
+		}
+		time.Sleep(retryDelay)
+	}
+}
+
 /*func reverseString(s string) string {
 	runes := []rune(s)
 	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
@@ -288,6 +318,10 @@ func main() {
 	}
 
 	grpcServer := grpc.NewServer()
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	hs.SetServingStatus("liveness", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, hs)
 
 	pb.RegisterInferenceServiceServer(grpcServer, &server{
 		workerID: *workerID,
@@ -296,11 +330,12 @@ func main() {
 		metrics:  m,
 	})
 
-	go handleShutdown(grpcServer, cancelProcessors, metricsSrv, q)
+	go handleShutdown(grpcServer, hs, cancelProcessors, metricsSrv, q)
 
-	log.Printf("[startup] Worker [%s] ready — port:%d  metrics:%d  ml:%s  queue:%d  processors:%d",
+	log.Printf("[startup] Worker [%s] listening — port:%d  metrics:%d  ml:%s  queue:%d  processors:%d",
 		*workerID, *port, *metricsPort, *pythonMLAddr, *queueCap, *numProcessors)
 
+	go warmUp(mlClient, hs)
 	if err := grpcServer.Serve(lis); err != nil {
 		log.Fatalf("Failed to serve:% v", err)
 	}
@@ -314,11 +349,14 @@ func main() {
 // handlers, and those handlers are blocked on a response from a processor. So the
 // processors must stay alive until GracefulStop returns — cancelling them first
 // would strand every queued request and hang the drain until the timeout.
-func handleShutdown(grpcServer *grpc.Server, cancelProcessors context.CancelFunc, metricsSrv *http.Server, q *queue.BoundedQueue) {
+func handleShutdown(grpcServer *grpc.Server, hs *health.Server, cancelProcessors context.CancelFunc, metricsSrv *http.Server, q *queue.BoundedQueue) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	sig := <-sigCh
 
+	// Report NOT_SERVING on every health service, and ignore later updates, so a
+	// warm-up that finishes mid-shutdown cannot flip the pod back to ready.
+	hs.Shutdown()
 	log.Printf("[shutdown] %v received — refusing new requests, draining %d queued (timeout %v)",
 		sig, q.Depth(), *drainTimeout)
 

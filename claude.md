@@ -22,7 +22,7 @@ A production-quality, containerized distributed ML inference system.
   its Python ML service. This is implemented and working — don't propose
   N:1 or shared-pool alternatives without discussing first.
 
-## Current state (last updated 2026-09-24, v0.5.2)
+## Current state (last updated 2026-09-25, v0.5.3)
 
 - Full Docker stack, 7 containers, verified live request chain:
   `client → frontend:8080 → worker-N:50051 → ml-service-N:50060 → TinyLlama → real output`
@@ -32,18 +32,19 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is IN PROGRESS.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker + ML in one Pod, 2 replicas, one per node), headless
-  Service `inference-pair`, frontend v0.5.2 behind NodePort 30080 → host 18080.
-  Load balancing across pods is verified (2/2 split on the first burst).
-- `project_2.md` is at v0.5.2 and reflects actual (not planned) state.
-  Phase 5 progress table is in §7, kind run steps in §6.5.
+  Deployment (worker v0.5.3 + ML as a native sidecar, 2 replicas spread across
+  nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
+  frontend v0.5.2 behind NodePort 30080 → host 18080. Load balancing across
+  pods is verified; pods start with 0 restarts and only get traffic after a
+  warm-up inference.
+- `project_2.md` is at v0.5.3 and reflects actual (not planned) state.
+  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.19.
 
 ## On the horizon (in order)
 
-1. **Kubernetes, remaining** (Phase 5): register `grpc.health.v1` on the
-   worker (it doesn't have it yet), then startup/readiness/liveness probes;
-   anti-affinity required → preferred; worker `MaxConnectionAge`; HPA on
-   `worker_queue_depth`; Kustomize base/overlays.
+1. **Kubernetes, remaining** (Phase 5): worker `MaxConnectionAge` (next);
+   Prometheus + prometheus-adapter and HPA on `worker_queue_depth`; Kustomize
+   base/overlays; ML service SIGTERM handler and cancellable generation.
 2. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
    on this machine, so it needs a rented GPU instance or a CPU-backend source
    build. Don't start the code until that's settled.
@@ -79,6 +80,20 @@ A production-quality, containerized distributed ML inference system.
   longer exists. Don't remove `conn.Connect()` or `WithIdleTimeout(0)`: without
   them a fresh or idle frontend sends its whole first burst to one pod. Keep
   the shed-retry loop — `round_robin` knows nothing about `ResourceExhausted`.
+- **Probes (§9.18):** readiness = the worker's `grpc.health.v1` service `""`,
+  SERVING only after the warm-up inference; liveness = service `"liveness"`,
+  SERVING as soon as the process runs. Never make liveness depend on warm-up
+  or the ML service — a slow cold start would then cause an endless restart
+  loop. The probe's `service:` string must match the Go code exactly.
+- **Rollouts (§9.19):** `maxSurge: 0, maxUnavailable: 1` and `preferred`
+  anti-affinity are deliberate. `required` + surge deadlocked a rollout, and
+  surge needs spare capacity that GPU clusters won't have in Phase 6.
+- **Validate manifests with `kubectl apply --dry-run=server`** before a real
+  apply; it checks against the live API schema without changing anything.
+- **First-inference latency on this laptop is unreliable** (19–83s cold vs
+  7–15s warm). Windows (15.7GB RAM) is overcommitted by the 12GB WSL VM and
+  pages VM memory out; Linux can't see it. Compare relative results, not
+  absolute cold latency, and don't redesign the app around it (§6.5).
 - **Check the running image before trusting a k8s test.**
   `kubectl get pods -o custom-columns=POD:.metadata.name,IMAGE:.spec.containers[0].image`.
   A test once "passed" on the old image because the manifest tag was never
