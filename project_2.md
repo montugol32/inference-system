@@ -1,15 +1,16 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.4  
+**Version:** 0.5.5  
 **Status:** Active Development  
 **Documentation Date:** 2026-09-26  
 **Goal:** Production-grade distributed ML inference system  
 **Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
 inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes) is in
 progress: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
-Service, startup ordering, warm-up-gated readiness and liveness, and discovery of
-scaled-up pods are done; autoscaling is next.
+Service, startup ordering, warm-up-gated readiness and liveness, discovery of
+scaled-up pods, and autoscaling on queue depth (Prometheus + prometheus-adapter + HPA)
+are done; a SIGTERM handler for the ML service is next.
 
 ---
 
@@ -255,9 +256,14 @@ inference-system/
 │
 ├── k8s/
 │   ├── kind-cluster.yaml           # 1 control-plane + 2 workers, /models mount, 30080→18080
-│   ├── deployment.yaml             # inference-pair: worker + ML sidecar Pod, probes, 2 replicas
+│   ├── deployment.yaml             # inference-pair: worker + ML sidecar Pod, probes, scrape
+│   │                               #   annotations; no replicas field (the HPA owns it)
 │   ├── service-worker.yaml         # headless Service for the pairs (clusterIP: None)
-│   └── frontend.yaml               # frontend Deployment + NodePort Service (30080)
+│   ├── frontend.yaml               # frontend Deployment + NodePort Service (30080)
+│   ├── hpa.yaml                    # HPA: 2–3 replicas on worker_queue_depth (target 2)
+│   └── monitoring/
+│       ├── prometheus-values.yaml          # Helm values: server only, 15s scrape
+│       └── prometheus-adapter-values.yaml  # Helm values: one rule → worker_queue_depth
 │
 ├── bin/                            # built binaries (gitignored)
 ├── docker-compose.yml              # full 7-service stack
@@ -381,9 +387,14 @@ is no dynamic batcher and no `--max-batch-size` / `--max-wait-ms` flag — see �
 - One container per worker (1:1 mapping); on Kubernetes it is a native sidecar (§9.17)
 
 **Known gaps:**
-- No SIGTERM handler: `serve()` only catches `KeyboardInterrupt`, so SIGTERM kills the
-  process at once (exit 143). The sidecar ordering means this now happens after the
-  worker has drained, but the shutdown itself is still abrupt.
+- **SIGTERM is ignored.** `serve()` only catches `KeyboardInterrupt` (SIGINT), and the
+  process runs as PID 1 in its container. Linux drops any signal that PID 1 has not
+  installed a handler for, so SIGTERM does nothing and the kubelet has to wait out the
+  whole `terminationGracePeriodSeconds` (90s) and send SIGKILL (exit 137). Confirmed
+  from `/proc/1/status`: `SigCgt` includes SIGINT (2) but not SIGTERM (15). Effect:
+  every pod removal (scale-down, rollout step) takes ~97s even with nothing to drain,
+  holding ~1GB for that time. In Compose the same thing happens after Docker's 10s
+  default. Fix: install a SIGTERM handler that calls `server.stop(grace)`.
 - Generation can't be cancelled. `InferBatch` checks `context.is_active()` only before
   inference starts. When a caller gives up mid-generation, llama.cpp keeps going and holds
   the model lock; the next request then waits for work nobody will read (measured 14–21s
@@ -447,8 +458,9 @@ Each process builds its own private `prometheus.Registry` and serves it on its o
 | `frontend_retries_total` | Counter | Shed-triggered retries to another worker |
 | `frontend_request_duration_seconds` | Histogram | End-to-end client latency |
 
-`worker_queue_depth` is the intended **HPA signal** under Kubernetes — scaling on queue
-depth rather than CPU is the payoff for this phase.
+`worker_queue_depth` is the **HPA signal** on Kubernetes: Prometheus scrapes it and
+prometheus-adapter serves it through `custom.metrics.k8s.io` (§9.21). It counts requests
+*waiting*, not the one being processed.
 
 ---
 
@@ -615,8 +627,54 @@ pod for the duration of each warm-up.
   Windows apps, stop idle containers (`docker stop open-webui`), or lower `memory=` in
   `.wslconfig` (at the cost of Linux evicting pages itself).
 
-Tear down with `kind delete cluster --name inference`. To free RAM without deleting it:
-`kubectl scale deployment inference-pair --replicas=0`.
+**Autoscaling (Step 5).** Needs Helm (v4.3.0, installed to `~/.local/bin` with its
+checksum verified). On this network Helm times out downloading charts from GitHub (the
+download host takes ~15s to respond), so fetch the chart files with curl, check each
+against the digest in Helm's repository index, and install from the local file:
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+mkdir -p ~/charts && cd ~/charts                  # outside the repo: only values files are ours
+IDX=~/.cache/helm/repository/prometheus-community-index.yaml
+for c in prometheus-29.33.1 prometheus-adapter-5.3.0; do
+  curl -sSL -m 180 -o $c.tgz \
+    https://github.com/prometheus-community/helm-charts/releases/download/$c/$c.tgz
+  L=$(grep -n "releases/download/$c/$c.tgz" $IDX | head -1 | cut -d: -f1)
+  echo "$c expected $(head -n $L $IDX | grep digest: | tail -1 | awk '{print $NF}')"
+  echo "$c actual   $(sha256sum $c.tgz | cut -d' ' -f1)"
+done
+cd ~/inference-system
+
+helm install prometheus ~/charts/prometheus-29.33.1.tgz -n monitoring --create-namespace \
+  -f k8s/monitoring/prometheus-values.yaml
+helm install prometheus-adapter ~/charts/prometheus-adapter-5.3.0.tgz -n monitoring \
+  -f k8s/monitoring/prometheus-adapter-values.yaml
+kubectl apply -f k8s/hpa.yaml
+```
+
+Check each link before trusting the next (details in §9.21):
+
+```bash
+kubectl -n monitoring port-forward svc/prometheus-server 9090:80 &
+curl -s 'localhost:9090/api/v1/query?query=worker_queue_depth'          # one series per pod
+kubectl get apiservice v1beta1.custom.metrics.k8s.io                     # AVAILABLE True
+kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta1/namespaces/default/pods/*/worker_queue_depth"
+kubectl get hpa inference-pair                                           # TARGETS 0/2
+```
+
+**`deployment.yaml` has no `replicas` field on purpose** — the HPA owns the count.
+Removing it from a Deployment that was already applied needs one extra step, or the next
+`kubectl apply` resets it to 1: run `kubectl apply set-last-applied -f k8s/deployment.yaml`
+once after deleting the line (§9.21).
+
+Use `kubectl diff -f <file>` to see exactly what an apply would change. The client-side
+`--dry-run=server` can print `configured` even when nothing would change.
+
+Tear down with `kind delete cluster --name inference`. To free RAM without deleting it,
+delete the HPA first (`kubectl delete -f k8s/hpa.yaml`), then
+`kubectl scale deployment inference-pair --replicas=0` — otherwise the HPA scales it
+straight back to 2.
 
 ---
 
@@ -673,9 +731,11 @@ vLLM is not (§8). Run instructions in §6.5.
 | `grpc.health.v1` on the worker + warm-up | ✅ Done | worker v0.5.3 (§9.18) |
 | Readiness + liveness probes on the worker | ✅ Done | readiness waits for warm-up; liveness checks only the process |
 | Worker `MaxConnectionAge` | ✅ Done | worker v0.5.4; a scaled-up pod gets traffic within ~60s instead of never (§9.20) |
-| HPA on `worker_queue_depth` | 📋 Next | needs Prometheus + prometheus-adapter for a custom metric |
+| Prometheus scraping the worker pods | ✅ Done | Helm chart `prometheus` 29.33.1, server only, 15s scrape; pods opt in by annotation |
+| prometheus-adapter serving `worker_queue_depth` | ✅ Done | chart 5.3.0, one explicit rule; `custom.metrics.k8s.io` available |
+| HPA on `worker_queue_depth` | ✅ Done | 2–3 replicas, target 2 waiting per pod; scaled up and back down as predicted (§9.21) |
+| ML service SIGTERM handler | 📋 Next | SIGTERM is ignored (PID 1), so every pod removal waits out the 90s grace (§4.4) |
 | Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
-| ML service SIGTERM handler | 📋 | still exits 143 on SIGTERM (§4.4) |
 | Cancellable generation | 📋 | abandoned generations hold the model lock (§4.4) |
 
 ### 📋 Phase 6: vLLM Backend
@@ -698,13 +758,13 @@ JSON logging.
 
 ### Now (Phase 5 — Kubernetes, remaining)
 ```
-1. Prometheus + prometheus-adapter, then HPA on worker_queue_depth
-2. Restructure k8s/ into Kustomize base/ + overlays/local
-3. ML service: SIGTERM handler, cancellable generation
+1. ML service SIGTERM handler (pod removal ~97s → a few seconds)
+2. Cancellable generation in the ML service
+3. Restructure k8s/ into Kustomize base/ + overlays/local
 ```
 Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin,
 native-sidecar startup ordering, warm-up-gated readiness, liveness, discovery of
-scaled-up pods (MaxConnectionAge).
+scaled-up pods (MaxConnectionAge), autoscaling on queue depth.
 
 ### Next (Phase 6 — vLLM)
 ```
@@ -919,19 +979,25 @@ makes it a **native sidecar** rather than a run-once init container. Kubernetes 
 2. **Keeps it running** alongside the worker.
 3. **Stops it after** the worker on termination.
 
-Point 1 removed the 2–3 worker restarts per pod start (§9.6). Point 3 fixes a
-shutdown bug: as ordinary containers, both got SIGTERM at the same moment, and the
-ML service (no SIGTERM handler) died while the worker was still draining requests
-through it. Compose had hidden this by stopping services in reverse dependency order.
+Point 1 removed the 2–3 worker restarts per pod start (§9.6). Point 3 guarantees the
+ML service is still running for the whole of the worker's drain, however the ML
+service handles SIGTERM, because it is only signalled once the worker has exited.
+Compose provided the same guarantee by stopping services in reverse dependency order.
+
+(An earlier version of this section said the ML service used to "die while the worker
+was still draining". That was wrong: the ML service runs as PID 1 with no SIGTERM
+handler, so it *ignores* SIGTERM and is only ever stopped by SIGKILL when the grace
+period runs out — see §4.4. Before `terminationGracePeriodSeconds: 90`, that meant the
+whole pod was SIGKILLed at the 30s default, cutting any drain longer than 30s short.)
 
 The startupProbe is a plain TCP check on 50060. That is a correct "model loaded"
 signal only because `ml_service.py` builds `MLService(...)` — which loads the model —
 before it binds the port. If that order ever changes, this probe becomes wrong.
 
 A terminated pod's status is decided by its main containers only, so the sidecar's
-exit 143 no longer shows the pod as `Error`; it shows `Completed` because the worker
-exits 0 after draining. `terminationGracePeriodSeconds: 90` covers the worker's 60s
-drain plus the sidecar's shutdown; the 30s default would have cut the drain short.
+SIGKILL (exit 137) no longer shows the pod as `Error`; it shows `Completed` because the
+worker exits 0 after draining. `terminationGracePeriodSeconds: 90` covers the worker's
+60s drain plus the sidecar's shutdown; the 30s default would have cut the drain short.
 
 ### 9.18 Readiness Means Warm; Liveness Means Alive
 
@@ -1023,6 +1089,69 @@ Both settings are flags, and their comments state the constraints, because the f
 mode of "tuning" them badly is silent: a long max age just quietly stops scale-up from
 helping.
 
+### 9.21 Autoscaling on Queue Depth
+
+**Pipeline.** The HPA never talks to Prometheus. It asks the Kubernetes API for
+`custom.metrics.k8s.io`, which prometheus-adapter serves (it registers an `APIService`,
+so the API server forwards those requests to it):
+
+```text
+worker :9100/metrics ─scrape 15s─► Prometheus ◄─PromQL─ prometheus-adapter
+  worker_queue_depth                                    (custom.metrics.k8s.io)
+                                                               ▲
+                                              HPA controller ──┘ every 15s ──► Deployment
+```
+
+- **Prometheus** (Helm chart `prometheus`, server only). Its `kubernetes-pods` job
+  scrapes pods annotated `prometheus.io/scrape: "true"` (port and path from the other
+  two annotations) and adds `namespace` and `pod` labels. Default scrape interval is
+  1m; set to 15s because the HPA can only react as fast as data arrives. Each pod is
+  scraped once even though it declares three container ports.
+- **prometheus-adapter.** `rules.default: false` plus one explicit rule, so exactly one
+  metric is exposed. `resources.overrides` maps the Prometheus labels `namespace`/`pod`
+  to Kubernetes objects — this is why those labels matter. The chart's default
+  Prometheus URL (`prometheus.default.svc:9090`) is wrong here and would fail silently;
+  it is set to `prometheus-server.monitoring.svc:80`.
+- **HPA** (`autoscaling/v2`, `type: Pods`, `AverageValue: 2`, 2–3 replicas). Computes
+  `ceil(replicas × average / target)` with a 10% tolerance. Target 2 waiting requests per
+  pod ≈ 20s of queueing on this hardware before adding capacity. Scale-up: no
+  stabilization window, 1 pod/min. Scale-down: 5-minute window, 1 pod/min — a removed
+  pod's warm-up has to be paid again when load returns. `maxReplicas: 3` is this
+  laptop's memory limit.
+
+Third-party infrastructure comes from pinned Helm charts plus a small values file in
+git; the application stays plain YAML written by hand.
+
+**`replicas` belongs to the HPA.** With `replicas: 2` in `deployment.yaml`, every
+`kubectl apply` would reset whatever the HPA chose. Deleting the line isn't enough:
+client-side apply remembers the last applied config, treats a removed field as "delete
+it", and the count falls to the default of 1. The fix (from the Kubernetes docs) is
+`kubectl apply set-last-applied -f k8s/deployment.yaml` after deleting the line, which
+updates only apply's record, not the live object.
+
+**Measured** (`-n 30 -c 12`, 2 → 3 pods):
+
+| HPA age | Reading | Event |
+|---|---|---|
+| 1m52s | `5/2` | 12 in flight on 2 pods → `ceil(2 × 5/2) = 5`, capped at 3 |
+| 2m09s | `5/2`, 3 replicas | `New size: 3; reason: pods metric worker_queue_depth above target` |
+| 2m24s | `3333m/2` | 10 waiting averaged over 3 pods — the new pod isn't serving yet |
+| 4m16s | `0/2` | load finished; 30/30 OK, max 69s |
+| 9m06s | 2 replicas | `New size: 2; reason: All metrics below target` (after the 5-minute window) |
+
+The new pod took ~20s to start, ~38s to warm up, then up to ~60s to be discovered
+(§9.20). From queues building to useful capacity: **~2–2.5 minutes**. The burst lasted
+2m15s, so the new pod served only 2 of 30 requests; the queue absorbed the burst.
+
+Lessons:
+- **Autoscaling is for sustained load changes, not bursts**, when a replica takes minutes
+  to become useful. Bursts are handled by the queue and backpressure (Phase 4), by
+  `minReplicas`, and by shortening startup. Warm-up (38s) and discovery (≤60s) are the
+  parts under this project's control.
+- **Pods that are warming up or not yet discovered report a queue depth of 0**, which
+  lowers the average and can make the HPA under-scale while new pods come up.
+  Immaterial at `maxReplicas: 3`; worth handling in a larger cluster.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1045,10 +1174,13 @@ helping.
   rollouts that wait for warm pods
 - Pods added by scaling up start receiving traffic within ~60s, with no restart of the
   frontend
+- Autoscaling on queue depth: Prometheus scrapes the workers, prometheus-adapter serves
+  `worker_queue_depth` through the Kubernetes API, and an HPA scales 2–3 pods on it
 
 ### 10.2 What Is Not Yet Built
-- Autoscaling, Kustomize layout (Phase 5 — remaining, see §7)
-- ML service SIGTERM handling and cancellable generation (§4.4)
+- ML service SIGTERM handling — every pod removal waits out the 90s grace (§4.4)
+- Cancellable generation in the ML service (§4.4)
+- Kustomize layout (Phase 5 — remaining, see §7)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
@@ -1060,9 +1192,9 @@ helping.
 
 ### 10.3 Immediate Next Action
 ```
-1. Install Prometheus and have it scrape the worker pods' /metrics
-2. Install prometheus-adapter to expose worker_queue_depth as a custom metric
-3. HorizontalPodAutoscaler on inference-pair driven by that metric
+1. SIGTERM handler in ml_service.py: call server.stop(grace) so the sidecar exits
+   within seconds of being signalled (the worker has already drained by then)
+2. Verify: delete a pod and time Terminating → gone (expect ~97s → a few seconds)
 ```
 
 ---
@@ -1072,8 +1204,8 @@ helping.
 As of 2026-09-26, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
 backpressure, Prometheus metrics, graceful shutdown, gRPC load balancing across pods,
-ordered pod startup and shutdown, warm-up-gated readiness, and automatic discovery of
-scaled-up pods in place.
+ordered pod startup and shutdown, warm-up-gated readiness, automatic discovery of
+scaled-up pods, and autoscaling on queue depth in place.
 
 **Milestone log:**
 ```
@@ -1083,9 +1215,10 @@ scaled-up pods in place.
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
 🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
-             ordering, probes, scale-up discovery done; autoscaling next)
+             ordering, probes, scale-up discovery, autoscaling done;
+             ML service shutdown and Kustomize layout remaining)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: Prometheus + prometheus-adapter, then HPA on queue depth.
+Next: SIGTERM handler for the ML service.
 The dynamic batcher was evaluated and cancelled — see §9.8.

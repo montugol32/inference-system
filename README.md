@@ -207,12 +207,34 @@ Each pod starts in a fixed order: the ML service runs as a native sidecar and th
 its model to load, then the worker runs one warm-up inference before its readiness probe passes. A
 new pod shows `1/2` during warm-up and only receives traffic once it reaches `2/2`.
 
+### Autoscaling
+
+The Deployment scales between 2 and 3 pods on `worker_queue_depth`: Prometheus scrapes the workers,
+prometheus-adapter serves the metric through the Kubernetes API, and an HPA acts on it. The two
+monitoring components are installed from pinned Helm charts with values files in `k8s/monitoring/`:
+
+```bash
+helm install prometheus ~/charts/prometheus-29.33.1.tgz -n monitoring --create-namespace \
+  -f k8s/monitoring/prometheus-values.yaml
+helm install prometheus-adapter ~/charts/prometheus-adapter-5.3.0.tgz -n monitoring \
+  -f k8s/monitoring/prometheus-adapter-values.yaml
+kubectl apply -f k8s/hpa.yaml
+kubectl get hpa inference-pair -w
+```
+
+The charts are downloaded with curl and checked against Helm's repository index first, because
+Helm's own download times out on this network; see §6.5 of [project_2.md](project_2.md) for the
+full commands. A new pod takes roughly 2–2.5 minutes from queues building to serving traffic, so
+autoscaling helps with sustained load, while short bursts are absorbed by the worker queues.
+
 | Manifest | Contents |
 |----------|----------|
 | `k8s/kind-cluster.yaml` | 1 control-plane + 2 workers, model directory mounted into the workers, port 30080 → 18080 |
-| `k8s/deployment.yaml` | `inference-pair`: worker + ML sidecar Pod, 2 replicas spread across nodes, gRPC readiness/liveness probes, one-at-a-time rollouts |
+| `k8s/deployment.yaml` | `inference-pair`: worker + ML sidecar Pod, spread across nodes, gRPC readiness/liveness probes, one-at-a-time rollouts, Prometheus scrape annotations. No `replicas` field: the HPA owns it |
 | `k8s/service-worker.yaml` | Headless Service, so DNS returns every pod IP |
 | `k8s/frontend.yaml` | Frontend Deployment + NodePort Service |
+| `k8s/hpa.yaml` | HPA: 2–3 replicas, target 2 waiting requests per pod |
+| `k8s/monitoring/` | Helm values for Prometheus (server only, 15s scrape) and prometheus-adapter (one rule) |
 
 ---
 
@@ -253,10 +275,11 @@ bin/            Built binaries (gitignored)
 **Working:** full Docker stack, real LLM inference end-to-end, bounded queue with backpressure,
 frontend shed-retry across workers, Prometheus metrics on all Go services, graceful shutdown with
 queue drain, local Kubernetes deployment with gRPC load balancing across pods, ordered pod startup,
-and warm-up-gated readiness probes.
+warm-up-gated readiness probes, and autoscaling on queue depth.
 
-**Not yet built:** Kubernetes autoscaling, router service (model-aware routing, circuit breakers),
-API gateway (auth, rate limiting, TLS), streaming responses, multi-modal support beyond LLM.
+**Not yet built:** clean SIGTERM handling in the ML service, router service (model-aware routing,
+circuit breakers), API gateway (auth, rate limiting, TLS), streaming responses, multi-modal support
+beyond LLM.
 
 **Deliberately not built:** a Go-side dynamic batcher. The ML engine runs one prompt at a time, so
 batching in Go would add latency without adding throughput; see §9.8 of [project_2.md](project_2.md).

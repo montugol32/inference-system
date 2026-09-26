@@ -1,0 +1,29 @@
+# Where Prometheus lives. The chart's default (prometheus.default.svc:9090)
+# does not exist here; the adapter would start fine and serve nothing.
+prometheus:
+  url: http://prometheus-server.monitoring.svc
+  port: 80
+
+rules:
+  # The default rules expose every series that has namespace/pod labels.
+  # We want exactly one metric, defined explicitly below.
+  default: false
+  custom:
+    - seriesQuery: 'worker_queue_depth{namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace:
+            resource: namespace
+          pod:
+            resource: pod
+      name:
+        matches: "^worker_queue_depth$"
+        as: "worker_queue_depth"
+      metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 128Mi

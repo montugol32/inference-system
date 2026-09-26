@@ -1,0 +1,27 @@
+# Only the Prometheus server. The chart's extras are off: nothing in this
+# project uses them, and this laptop has no memory to spare.
+alertmanager:
+  enabled: false
+kube-state-metrics:
+  enabled: false
+prometheus-node-exporter:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false
+
+server:
+  global:
+    # Chart default is 1m. The HPA can only react as fast as data arrives.
+    scrape_interval: 15s
+    evaluation_interval: 15s
+  # No persistent volume: data lives in the pod and is lost if it restarts.
+  # Fine for a local cluster whose job is driving autoscaling, not history.
+  persistentVolume:
+    enabled: false
+  retention: 6h
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi

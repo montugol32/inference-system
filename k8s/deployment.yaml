@@ -3,7 +3,6 @@ kind: Deployment
 metadata:
   name: inference-pair
 spec:
-  replicas: 2
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -16,6 +15,10 @@ spec:
     metadata:
       labels:
         app: inference-pair
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: "/metrics"
     spec:
       affinity:
         podAntiAffinity:
