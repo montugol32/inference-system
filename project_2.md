@@ -1,16 +1,17 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.5  
+**Version:** 0.5.6  
 **Status:** Active Development  
-**Documentation Date:** 2026-09-26  
+**Documentation Date:** 2026-09-27  
 **Goal:** Production-grade distributed ML inference system  
 **Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
 inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes) is in
 progress: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
 Service, startup ordering, warm-up-gated readiness and liveness, discovery of
-scaled-up pods, and autoscaling on queue depth (Prometheus + prometheus-adapter + HPA)
-are done; a SIGTERM handler for the ML service is next.
+scaled-up pods, autoscaling on queue depth (Prometheus + prometheus-adapter + HPA),
+and clean ML service shutdown are done; cancellable generation and a Kustomize layout
+remain.
 
 ---
 
@@ -386,15 +387,37 @@ is no dynamic batcher and no `--max-batch-size` / `--max-wait-ms` flag — see �
 - GGUF model mounted as read-only volume: `./ml/models:/models:ro`
 - One container per worker (1:1 mapping); on Kubernetes it is a native sidecar (§9.17)
 
+**Shutdown (image v0.5.5):** SIGTERM and SIGINT call `server.stop(grace=10)`;
+`wait_for_termination()` then returns and Python exits 0. This matters because the
+process runs as **PID 1** in its container, and Linux drops any signal PID 1 has no
+handler for. Before this, `serve()` only caught `KeyboardInterrupt`, so SIGTERM was
+silently ignored: every pod removal (scale-down, rollout step) waited out the whole
+90s `terminationGracePeriodSeconds` and ended in SIGKILL (exit 137), holding ~1GB the
+whole time. The old `KeyboardInterrupt` path was broken too: it called `server.stop()`
+without the required `grace` argument, which raises `TypeError`.
+
+| | Before | After |
+|---|---|---|
+| `SigCgt` in `/proc/1/status` | `…00000002` (SIGINT only) | `…00004002` (SIGTERM added) |
+| SIGTERM → ML service stopped | never (SIGKILL at 90s) | 236ms |
+| `time kubectl delete pod` | ~97s | **4.96s** |
+
+The 10s grace fits inside the pod's 90s budget after the worker's 60s drain; with the
+sidecar ordering (§9.17) nothing is normally in flight by the time the ML service is
+signalled. If an inference *were* in flight, `grace` cancels the RPC but llama.cpp keeps
+generating and Python waits for that thread before exiting (see the next gap).
+
 **Known gaps:**
-- **SIGTERM is ignored.** `serve()` only catches `KeyboardInterrupt` (SIGINT), and the
-  process runs as PID 1 in its container. Linux drops any signal that PID 1 has not
-  installed a handler for, so SIGTERM does nothing and the kubelet has to wait out the
-  whole `terminationGracePeriodSeconds` (90s) and send SIGKILL (exit 137). Confirmed
-  from `/proc/1/status`: `SigCgt` includes SIGINT (2) but not SIGTERM (15). Effect:
-  every pod removal (scale-down, rollout step) takes ~97s even with nothing to drain,
-  holding ~1GB for that time. In Compose the same thing happens after Docker's 10s
-  default. Fix: install a SIGTERM handler that calls `server.stop(grace)`.
+- Handlers are installed only after the model loads and the server starts, so a pod
+  deleted during its first ~15s still ignores SIGTERM and waits out the grace period.
+  Rare; not worth a separate startup-phase handler yet.
+- **`print()` output is invisible until exit.** `inference_engine.py` uses `print()`,
+  and Python block-buffers stdout when it isn't a terminal, as in any container. Those
+  lines only reach `kubectl logs` when the process exits cleanly (they appeared 27 min
+  late, right after "ML service stopped"); under SIGKILL they were lost. `logger` output
+  goes to stderr, which isn't buffered, so it is unaffected. Fix: `ENV
+  PYTHONUNBUFFERED=1` in `ml/Dockerfile`, or switch the `print()` calls to `logger`.
+  Bundled with the next ML image change.
 - Generation can't be cancelled. `InferBatch` checks `context.is_active()` only before
   inference starts. When a caller gives up mid-generation, llama.cpp keeps going and holds
   the model lock; the next request then waits for work nobody will read (measured 14–21s
@@ -585,8 +608,8 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 # Versioned tags only, never :latest — new code gets a new tag.
 docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.5.0       -f ml/Dockerfile .   # slow; or retag the compose image
-for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.0; do
+docker build -t inference-ml:v0.5.5       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
+for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.5; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -734,9 +757,9 @@ vLLM is not (§8). Run instructions in §6.5.
 | Prometheus scraping the worker pods | ✅ Done | Helm chart `prometheus` 29.33.1, server only, 15s scrape; pods opt in by annotation |
 | prometheus-adapter serving `worker_queue_depth` | ✅ Done | chart 5.3.0, one explicit rule; `custom.metrics.k8s.io` available |
 | HPA on `worker_queue_depth` | ✅ Done | 2–3 replicas, target 2 waiting per pod; scaled up and back down as predicted (§9.21) |
-| ML service SIGTERM handler | 📋 Next | SIGTERM is ignored (PID 1), so every pod removal waits out the 90s grace (§4.4) |
+| ML service SIGTERM handler | ✅ Done | image v0.5.5; pod removal ~97s → 4.96s (§4.4) |
 | Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
-| Cancellable generation | 📋 | abandoned generations hold the model lock (§4.4) |
+| Cancellable generation | 📋 Next | abandoned generations hold the model lock (§4.4); bundle `PYTHONUNBUFFERED=1` with it |
 
 ### 📋 Phase 6: vLLM Backend
 Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
@@ -758,9 +781,8 @@ JSON logging.
 
 ### Now (Phase 5 — Kubernetes, remaining)
 ```
-1. ML service SIGTERM handler (pod removal ~97s → a few seconds)
-2. Cancellable generation in the ML service
-3. Restructure k8s/ into Kustomize base/ + overlays/local
+1. Cancellable generation in the ML service (+ unbuffered stdout)
+2. Restructure k8s/ into Kustomize base/ + overlays/local
 ```
 Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin,
 native-sidecar startup ordering, warm-up-gated readiness, liveness, discovery of
@@ -985,19 +1007,21 @@ service handles SIGTERM, because it is only signalled once the worker has exited
 Compose provided the same guarantee by stopping services in reverse dependency order.
 
 (An earlier version of this section said the ML service used to "die while the worker
-was still draining". That was wrong: the ML service runs as PID 1 with no SIGTERM
-handler, so it *ignores* SIGTERM and is only ever stopped by SIGKILL when the grace
-period runs out — see §4.4. Before `terminationGracePeriodSeconds: 90`, that meant the
-whole pod was SIGKILLed at the 30s default, cutting any drain longer than 30s short.)
+was still draining". That was wrong: the ML service ran as PID 1 with no SIGTERM
+handler, so it *ignored* SIGTERM and was only stopped by SIGKILL when the grace period
+ran out. Before `terminationGracePeriodSeconds: 90`, that meant the whole pod was
+SIGKILLed at the 30s default, cutting any drain longer than 30s short. Fixed in ML
+image v0.5.5 — see §4.4.)
 
 The startupProbe is a plain TCP check on 50060. That is a correct "model loaded"
 signal only because `ml_service.py` builds `MLService(...)` — which loads the model —
 before it binds the port. If that order ever changes, this probe becomes wrong.
 
-A terminated pod's status is decided by its main containers only, so the sidecar's
-SIGKILL (exit 137) no longer shows the pod as `Error`; it shows `Completed` because the
-worker exits 0 after draining. `terminationGracePeriodSeconds: 90` covers the worker's
-60s drain plus the sidecar's shutdown; the 30s default would have cut the drain short.
+A terminated pod's status is decided by its main containers only, so it shows
+`Completed` when the worker exits 0 after draining, whatever the sidecar's exit code.
+(This hid the sidecar's SIGKILL before v0.5.5; it now exits 0 as well.)
+`terminationGracePeriodSeconds: 90` covers the worker's 60s drain plus the sidecar's
+shutdown; the 30s default would have cut the drain short.
 
 ### 9.18 Readiness Means Warm; Liveness Means Alive
 
@@ -1176,10 +1200,11 @@ Lessons:
   frontend
 - Autoscaling on queue depth: Prometheus scrapes the workers, prometheus-adapter serves
   `worker_queue_depth` through the Kubernetes API, and an HPA scales 2–3 pods on it
+- Clean shutdown of every container: a pod is removed in ~5s, not ~97s
 
 ### 10.2 What Is Not Yet Built
-- ML service SIGTERM handling — every pod removal waits out the 90s grace (§4.4)
 - Cancellable generation in the ML service (§4.4)
+- ML service `print()` output is buffered until exit (§4.4)
 - Kustomize layout (Phase 5 — remaining, see §7)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
@@ -1192,20 +1217,21 @@ Lessons:
 
 ### 10.3 Immediate Next Action
 ```
-1. SIGTERM handler in ml_service.py: call server.stop(grace) so the sidecar exits
-   within seconds of being signalled (the worker has already drained by then)
-2. Verify: delete a pod and time Terminating → gone (expect ~97s → a few seconds)
+1. Cancellable generation: stream tokens from llama.cpp and stop when the gRPC caller
+   is gone, so an abandoned request releases the model lock
+2. In the same ML image: ENV PYTHONUNBUFFERED=1
+3. Then: Kustomize base/ + overlays/local
 ```
 
 ---
 
 ## Summary
 
-As of 2026-09-26, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-09-27, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
-backpressure, Prometheus metrics, graceful shutdown, gRPC load balancing across pods,
-ordered pod startup and shutdown, warm-up-gated readiness, automatic discovery of
-scaled-up pods, and autoscaling on queue depth in place.
+backpressure, Prometheus metrics, graceful shutdown of every container, gRPC load
+balancing across pods, ordered pod startup and shutdown, warm-up-gated readiness,
+automatic discovery of scaled-up pods, and autoscaling on queue depth in place.
 
 **Milestone log:**
 ```
@@ -1215,10 +1241,10 @@ scaled-up pods, and autoscaling on queue depth in place.
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
 🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
-             ordering, probes, scale-up discovery, autoscaling done;
-             ML service shutdown and Kustomize layout remaining)
+             ordering, probes, scale-up discovery, autoscaling, clean shutdown
+             done; cancellable generation and Kustomize layout remaining)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: SIGTERM handler for the ML service.
+Next: cancellable generation in the ML service.
 The dynamic batcher was evaluated and cancelled — see §9.8.

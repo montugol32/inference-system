@@ -3,11 +3,16 @@ from concurrent import futures
 import time
 import logging
 import argparse
+import signal
 
 import proto.ml_service.ml_service_pb2 as ml_service_pb2
 import proto.ml_service.ml_service_pb2_grpc as ml_service_pb2_grpc
 
 from llm.inference_engine import LLMInferenceEngine,LLMConfig,BackendType
+
+# In-flight RPCs get this long to finish after SIGTERM. Must fit inside the pod's
+# terminationGracePeriodSeconds (90s) after the worker's own drain (up to 60s).
+STOP_GRACE_S = 10
 
 logging.basicConfig(
     level=logging.INFO,
@@ -109,11 +114,19 @@ def serve(port:int, model_path:str ,n_threads: int=4, n_gpu_layer:int=0):
     logger.info(f"ML service listening on port {port}")
     logger.info(f"Ready to serve inference request from go worker")
 
-    try:
-        server.wait_for_termination()
-    except KeyboardInterrupt:
-        logger.info(f"Shutting down")
-        server.stop()
+    def _shutdown(signum, _frame):
+        # We run as PID 1 in the container, and Linux drops signals PID 1 has no
+        # handler for — without this, SIGTERM is ignored and the kubelet waits out
+        # the full grace period before SIGKILL. By the time the sidecar is
+        # signalled, the worker has already drained, so a short grace is enough.
+        logger.info(f"{signal.Signals(signum).name} received — stopping (grace {STOP_GRACE_S}s)")
+        server.stop(grace=STOP_GRACE_S)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    server.wait_for_termination()
+    logger.info("ML service stopped")
         
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Python ML service')

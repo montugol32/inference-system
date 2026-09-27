@@ -22,7 +22,7 @@ A production-quality, containerized distributed ML inference system.
   its Python ML service. This is implemented and working — don't propose
   N:1 or shared-pool alternatives without discussing first.
 
-## Current state (last updated 2026-09-26, v0.5.5)
+## Current state (last updated 2026-09-27, v0.5.6)
 
 - Full Docker stack, 7 containers, verified live request chain:
   `client → frontend:8080 → worker-N:50051 → ml-service-N:50060 → TinyLlama → real output`
@@ -32,20 +32,21 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is IN PROGRESS.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker v0.5.4 + ML as a native sidecar, spread across nodes,
-  gRPC readiness/liveness probes), headless Service `inference-pair`,
+  Deployment (worker v0.5.4 + ML v0.5.5 as a native sidecar, spread across
+  nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
   frontend v0.5.2 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
   releases `prometheus` and `prometheus-adapter`. Load balancing, warm-up
-  gating, scale-up discovery and autoscaling are all verified.
-- `project_2.md` is at v0.5.5 and reflects actual (not planned) state.
+  gating, scale-up discovery, autoscaling and clean pod shutdown (~5s) are
+  all verified.
+- `project_2.md` is at v0.5.6 and reflects actual (not planned) state.
   Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.21.
 
 ## On the horizon (in order)
 
-1. **Kubernetes, remaining** (Phase 5): ML service SIGTERM handler (next —
-   every pod removal currently waits out the 90s grace); cancellable
-   generation; Kustomize base/overlays.
+1. **Kubernetes, remaining** (Phase 5): cancellable generation in the ML
+   service (next; ship `ENV PYTHONUNBUFFERED=1` in the same image);
+   Kustomize base/overlays.
 2. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
    on this machine, so it needs a rented GPU instance or a CPU-backend source
    build. Don't start the code until that's settled.
@@ -101,9 +102,13 @@ A production-quality, containerized distributed ML inference system.
   ~15s; Helm times out). Fetch the `.tgz` with curl into `~/charts/`, verify
   it against the digest in `~/.cache/helm/repository/*-index.yaml`, install
   from the file. Charts are pinned: prometheus 29.33.1, prometheus-adapter 5.3.0.
-- **The ML service ignores SIGTERM** (PID 1 with no handler, §4.4), so pod
-  removal takes ~97s and ends in SIGKILL. Don't read that as a drain problem
-  in the worker — the worker exits within seconds.
+- **Containers run as PID 1, and PID 1 only receives signals it has a
+  handler for (§4.4).** The ML service needed an explicit SIGTERM handler
+  (v0.5.5) — without it, pod removal took ~97s and ended in SIGKILL. Any new
+  process that runs as a container's main command needs one too.
+- **ML service `print()` output is buffered** until the process exits, so it
+  doesn't show in `kubectl logs` while running; use `logger` (stderr) or set
+  `PYTHONUNBUFFERED=1`. Don't conclude a `print()` line "didn't run" from logs.
 - **`kubectl diff -f <file>`** shows exactly what an apply would change;
   `--dry-run=server` can say `configured` when nothing would.
 - **Validate manifests with `kubectl apply --dry-run=server`** before a real

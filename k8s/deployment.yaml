@@ -39,7 +39,7 @@ spec:
 
       initContainers:
         - name: ml-service
-          image: inference-ml:v0.5.0
+          image: inference-ml:v0.5.5
           restartPolicy: Always
           imagePullPolicy: IfNotPresent
           args:
