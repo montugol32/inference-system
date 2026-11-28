@@ -1,0 +1,7 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: inference-pair
+spec:
+  # This laptop's limit: each pod holds ~1GB and Windows has little to spare.
+  maxReplicas: 3

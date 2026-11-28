@@ -30,27 +30,27 @@ A production-quality, containerized distributed ML inference system.
   (`ResourceExhausted` when full), frontend retry-on-shed across the pool,
   Prometheus metrics on every process, graceful drain on SIGTERM, queue unit
   tests with race coverage.
-- **Phase 5 (Kubernetes) is IN PROGRESS.** A 3-node kind cluster named
+- **Phase 5 (Kubernetes) is COMPLETE.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
   Deployment (worker v0.5.4 + ML v0.5.7 as a native sidecar, spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
   frontend v0.5.2 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
   releases `prometheus` and `prometheus-adapter`. Load balancing, warm-up
-  gating, scale-up discovery, autoscaling and clean pod shutdown (~5s) are
-  all verified.
-- `project_2.md` is at v0.5.6 and reflects actual (not planned) state.
-  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.21.
+  gating, scale-up discovery, autoscaling, clean pod shutdown (~5s) and
+  cancellable generation are all verified. Manifests are Kustomize:
+  `k8s/base/` + `k8s/overlays/local/`; deploy with `kubectl apply -k
+  k8s/overlays/local` (bump image tags in the overlay's `images:`).
+- `project_2.md` is at v0.5.7 and reflects actual (not planned) state.
+  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.22.
 
 ## On the horizon (in order)
 
-1. **Kubernetes, remaining** (Phase 5): Kustomize base/overlays (last task;
-   cancellable generation shipped in ML v0.5.6/v0.5.7).
-2. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
+1. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
    on this machine, so it needs a rented GPU instance or a CPU-backend source
    build. Don't start the code until that's settled.
-3. Router service, then API gateway.
-4. Update `project_2.md` again at each milestone
+2. Router service, then API gateway.
+3. Update `project_2.md` again at each milestone
 
 ## Working agreements
 

@@ -30,16 +30,15 @@ spec:
                     app: inference-pair
                 topologyKey: kubernetes.io/hostname
 
-      volumes:
-        - name: model
-          hostPath:
-            path: /models
-            type: Directory
+      # No `volumes:` here on purpose. ml-service mounts a volume named `model`,
+      # and each overlay must say where the model comes from (hostPath on kind,
+      # a PVC in the cloud). Applying the base alone is rejected by the API server,
+      # so it can't be deployed by accident without a model source.
       terminationGracePeriodSeconds: 90
 
       initContainers:
         - name: ml-service
-          image: inference-ml:v0.5.7
+          image: inference-ml          # tag set by the overlay
           restartPolicy: Always
           imagePullPolicy: IfNotPresent
           args:
@@ -72,7 +71,7 @@ spec:
 
       containers:
         - name: worker
-          image: inference-worker:v0.5.4
+          image: inference-worker      # tag set by the overlay
           imagePullPolicy: IfNotPresent
           args:
             - "--port"

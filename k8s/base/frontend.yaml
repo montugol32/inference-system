@@ -14,7 +14,7 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: inference-frontend:v0.5.2
+          image: inference-frontend    # tag set by the overlay
           imagePullPolicy: IfNotPresent
           args:
             - "--port"
@@ -32,11 +32,10 @@ kind: Service
 metadata:
   name: frontend
 spec:
-  type: NodePort
+  # ClusterIP (the default) in the base; overlays/local exposes it as NodePort 30080.
   selector:
     app: frontend
   ports:
     - name: grpc
       port: 8080
       targetPort: 8080
-      nodePort: 30080

@@ -1,0 +1,20 @@
+# kind on this laptop: kubectl apply -k k8s/overlays/local
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+# kind nodes only see images loaded with `kind load`; never :latest.
+images:
+  - name: inference-ml
+    newTag: v0.5.7
+  - name: inference-worker
+    newTag: v0.5.4
+  - name: inference-frontend
+    newTag: v0.5.2
+
+patches:
+  - path: model-hostpath.yaml
+  - path: frontend-nodeport.yaml
+  - path: hpa-max.yaml

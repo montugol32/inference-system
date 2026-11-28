@@ -196,7 +196,7 @@ for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.7
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
-kubectl apply -f k8s/deployment.yaml -f k8s/service-worker.yaml -f k8s/frontend.yaml
+kubectl apply -k k8s/overlays/local    # Kustomize: base + kind-specific overlay
 ./bin/client --addr localhost:18080 -n 4 -c 4
 ```
 
@@ -218,7 +218,7 @@ helm install prometheus ~/charts/prometheus-29.33.1.tgz -n monitoring --create-n
   -f k8s/monitoring/prometheus-values.yaml
 helm install prometheus-adapter ~/charts/prometheus-adapter-5.3.0.tgz -n monitoring \
   -f k8s/monitoring/prometheus-adapter-values.yaml
-kubectl apply -f k8s/hpa.yaml
+# the HPA itself was created by `kubectl apply -k` above
 kubectl get hpa inference-pair -w
 ```
 
@@ -230,10 +230,11 @@ autoscaling helps with sustained load, while short bursts are absorbed by the wo
 | Manifest | Contents |
 |----------|----------|
 | `k8s/kind-cluster.yaml` | 1 control-plane + 2 workers, model directory mounted into the workers, port 30080 → 18080 |
-| `k8s/deployment.yaml` | `inference-pair`: worker + ML sidecar Pod, spread across nodes, gRPC readiness/liveness probes, one-at-a-time rollouts, Prometheus scrape annotations. No `replicas` field: the HPA owns it |
-| `k8s/service-worker.yaml` | Headless Service, so DNS returns every pod IP |
-| `k8s/frontend.yaml` | Frontend Deployment + NodePort Service |
-| `k8s/hpa.yaml` | HPA: 2–3 replicas, target 2 waiting requests per pod |
+| `k8s/base/deployment.yaml` | `inference-pair`: worker + ML sidecar Pod, spread across nodes, gRPC readiness/liveness probes, one-at-a-time rollouts, Prometheus scrape annotations. No `replicas` field (the HPA owns it), no image tags or model volume (the overlay sets them) |
+| `k8s/base/service-worker.yaml` | Headless Service, so DNS returns every pod IP |
+| `k8s/base/frontend.yaml` | Frontend Deployment + ClusterIP Service |
+| `k8s/base/hpa.yaml` | HPA: target 2 waiting requests per pod |
+| `k8s/overlays/local/` | kind-specific: image tags, `hostPath` model volume, frontend NodePort 30080, HPA max 3 replicas |
 | `k8s/monitoring/` | Helm values for Prometheus (server only, 15s scrape) and prometheus-adapter (one rule) |
 
 ---

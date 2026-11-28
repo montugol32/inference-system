@@ -1,0 +1,14 @@
+# The model comes from the host: k8s/kind-cluster.yaml mounts it into every
+# node at /models via extraMounts (project_2.md §9.16).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-pair
+spec:
+  template:
+    spec:
+      volumes:
+        - name: model
+          hostPath:
+            path: /models
+            type: Directory

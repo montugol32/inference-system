@@ -1,17 +1,17 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.6  
+**Version:** 0.5.7  
 **Status:** Active Development  
-**Documentation Date:** 2026-09-27  
+**Documentation Date:** 2026-11-28  
 **Goal:** Production-grade distributed ML inference system  
 **Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
-inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes) is in
-progress: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
+inference verified end-to-end in both. Phases 4 and 5 are complete. Phase 5 (Kubernetes)
+delivered: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
 Service, startup ordering, warm-up-gated readiness and liveness, discovery of
 scaled-up pods, autoscaling on queue depth (Prometheus + prometheus-adapter + HPA),
-clean ML service shutdown and cancellable generation are done; a Kustomize layout
-remains.
+clean ML service shutdown, cancellable generation, and a Kustomize base/overlay layout.
+Next is Phase 6 (vLLM), blocked on a hardware decision.
 
 ---
 
@@ -256,12 +256,20 @@ inference-system/
 │       └── tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf   # mounted as volume in compose
 │
 ├── k8s/
-│   ├── kind-cluster.yaml           # 1 control-plane + 2 workers, /models mount, 30080→18080
-│   ├── deployment.yaml             # inference-pair: worker + ML sidecar Pod, probes, scrape
-│   │                               #   annotations; no replicas field (the HPA owns it)
-│   ├── service-worker.yaml         # headless Service for the pairs (clusterIP: None)
-│   ├── frontend.yaml               # frontend Deployment + NodePort Service (30080)
-│   ├── hpa.yaml                    # HPA: 2–3 replicas on worker_queue_depth (target 2)
+│   ├── kind-cluster.yaml           # kind's own config (not applied): 1 control-plane +
+│   │                               #   2 workers, /models mount, 30080→18080
+│   ├── base/                       # environment-independent (§9.22); not deployable alone
+│   │   ├── kustomization.yaml
+│   │   ├── deployment.yaml         # inference-pair: worker + ML sidecar Pod, probes, scrape
+│   │   │                           #   annotations; no replicas (HPA), no tags, no volumes
+│   │   ├── service-worker.yaml     # headless Service for the pairs (clusterIP: None)
+│   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
+│   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
+│   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
+│   │   ├── kustomization.yaml      # image tags (ml v0.5.7, worker v0.5.4, frontend v0.5.2)
+│   │   ├── model-hostpath.yaml     # model volume = hostPath /models
+│   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
+│   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
 │   └── monitoring/
 │       ├── prometheus-values.yaml          # Helm values: server only, 15s scrape
 │       └── prometheus-adapter-values.yaml  # Helm values: one rule → worker_queue_depth
@@ -637,7 +645,7 @@ for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.7
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
-kubectl apply -f k8s/deployment.yaml -f k8s/service-worker.yaml -f k8s/frontend.yaml
+kubectl apply -k k8s/overlays/local    # Kustomize: base + kind-specific overlay
 kubectl get pods -o wide                               # one inference-pair pod per node
 
 ./bin/client --addr localhost:18080 -n 4 -c 4          # expect ~2 requests per pod
@@ -697,7 +705,8 @@ helm install prometheus ~/charts/prometheus-29.33.1.tgz -n monitoring --create-n
   -f k8s/monitoring/prometheus-values.yaml
 helm install prometheus-adapter ~/charts/prometheus-adapter-5.3.0.tgz -n monitoring \
   -f k8s/monitoring/prometheus-adapter-values.yaml
-kubectl apply -f k8s/hpa.yaml
+# The HPA is part of the overlay, so `apply -k` above already created it. Until the
+# adapter is up it shows TARGETS <unknown> and holds minReplicas (2) — harmless.
 ```
 
 Check each link before trusting the next (details in §9.21):
@@ -710,16 +719,17 @@ kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta1/namespaces/default/pods/*
 kubectl get hpa inference-pair                                           # TARGETS 0/2
 ```
 
-**`deployment.yaml` has no `replicas` field on purpose** — the HPA owns the count.
+**`base/deployment.yaml` has no `replicas` field on purpose** — the HPA owns the count.
 Removing it from a Deployment that was already applied needs one extra step, or the next
-`kubectl apply` resets it to 1: run `kubectl apply set-last-applied -f k8s/deployment.yaml`
-once after deleting the line (§9.21).
+`kubectl apply` resets it to 1: run `kubectl apply set-last-applied -f <rendered manifest>`
+once after deleting the line (§9.21). (Done in September, before the Kustomize move.)
 
-Use `kubectl diff -f <file>` to see exactly what an apply would change. The client-side
+Use `kubectl diff -k k8s/overlays/local` to see exactly what an apply would change, and
+`kubectl kustomize k8s/overlays/local` to print the rendered YAML. The client-side
 `--dry-run=server` can print `configured` even when nothing would change.
 
 Tear down with `kind delete cluster --name inference`. To free RAM without deleting it,
-delete the HPA first (`kubectl delete -f k8s/hpa.yaml`), then
+delete the HPA first (`kubectl delete hpa inference-pair`), then
 `kubectl scale deployment inference-pair --replicas=0` — otherwise the HPA scales it
 straight back to 2.
 
@@ -755,7 +765,7 @@ Go worker wired to Python ML via `InferBatch` gRPC call. Dummy reverse-string lo
 | Real dynamic batcher | ❌ Cancelled | Batching belongs in the engine — see §9.8 |
 | Structured logging (JSON) | 📋 Deferred | still stdlib `log`; folded into Phase 7 |
 
-### 🔨 Phase 5: Kubernetes — IN PROGRESS
+### ✅ Phase 5: Kubernetes — COMPLETE
 
 Ordered ahead of the vLLM work because it is unblocked on current hardware, while
 vLLM is not (§8). Run instructions in §6.5.
@@ -766,9 +776,9 @@ vLLM is not (§8). Run instructions in §6.5.
 | Versioned images loaded into kind | ✅ Done | never `:latest`; new code gets a new tag |
 | Worker + ML as a **two-container Pod** | ✅ Done | `localhost:50060`; the k8s form of the 1:1 mapping (§9.3) |
 | Per-pod identity via downward API | ✅ Done | `POD_NAME` → `--id` → `worker_id` metric label |
-| Deployment, 2 replicas, one per node | ✅ Done | `k8s/deployment.yaml`, required pod anti-affinity |
+| Deployment, 2 replicas, one per node | ✅ Done | `k8s/base/deployment.yaml`, required pod anti-affinity |
 | Model volume | ✅ Done | `hostPath` locally, not a PVC (§9.16) |
-| Headless Service + gRPC `round_robin` | ✅ Done | `k8s/service-worker.yaml`, frontend v0.5.2 (§9.14) |
+| Headless Service + gRPC `round_robin` | ✅ Done | `k8s/base/service-worker.yaml`, frontend v0.5.2 (§9.14) |
 | Eager connect, no idle channel | ✅ Done | fixes first-burst pinning (§9.15) |
 | Compose on the same discovery code path | ✅ Done | network alias `workers` |
 | ML service as a native sidecar | ✅ Done | worker waits for the model: 0 restarts per start (was 2–3); ML stops after the worker drains (§9.17) |
@@ -782,7 +792,7 @@ vLLM is not (§8). Run instructions in §6.5.
 | prometheus-adapter serving `worker_queue_depth` | ✅ Done | chart 5.3.0, one explicit rule; `custom.metrics.k8s.io` available |
 | HPA on `worker_queue_depth` | ✅ Done | 2–3 replicas, target 2 waiting per pod; scaled up and back down as predicted (§9.21) |
 | ML service SIGTERM handler | ✅ Done | image v0.5.5; pod removal ~97s → 4.96s (§4.4) |
-| Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
+| Kustomize `base/` + `overlays/local` | ✅ Done | pure refactor: `kubectl diff -k` empty, apply `unchanged` (§9.22) |
 | Cancellable generation | ✅ Done | image v0.5.6/v0.5.7; next request's lock wait 30966ms → 0ms (§4.4) |
 | Unbuffered ML stdout | ✅ Done | `PYTHONUNBUFFERED=1`; `print()` lines appear live in `kubectl logs` |
 
@@ -804,14 +814,11 @@ JSON logging.
 
 ## 8. Roadmap
 
-### Now (Phase 5 — Kubernetes, remaining)
-```
-1. Restructure k8s/ into Kustomize base/ + overlays/local
-```
-Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin,
+### Done (Phase 5 — Kubernetes)
+Delivered: cluster, two-container Pod, Deployment, headless Service + round_robin,
 native-sidecar startup ordering, warm-up-gated readiness, liveness, discovery of
 scaled-up pods (MaxConnectionAge), autoscaling on queue depth, clean ML shutdown,
-cancellable generation.
+cancellable generation, Kustomize base/ + overlays/local.
 
 ### Next (Phase 6 — vLLM)
 ```
@@ -1201,6 +1208,35 @@ Lessons:
   lowers the average and can make the HPA under-scale while new pods come up.
   Immaterial at `maxReplicas: 3`; worth handling in a larger cluster.
 
+### 9.22 Kustomize: Base Plus a Per-Environment Overlay
+
+**Decided 2026-11-28.** `k8s/` was flat files that mixed what is true everywhere (pod
+layout, probes, sidecar ordering, rollout strategy, Services, the HPA metric) with what
+is true only for kind on this laptop. Kustomize, built into `kubectl`, splits them.
+
+| Lives in `overlays/local` | Why it is local |
+|---|---|
+| Image tags (`images:` transformer) | kind loads specific tags; a cloud overlay points at a registry |
+| Model volume = `hostPath: /models` | backed by kind `extraMounts` (§9.16); cloud would use a PVC |
+| Frontend Service `type: NodePort`, `nodePort: 30080` | wired to kind's `extraPortMappings` → host 18080 |
+| HPA `maxReplicas: 3` | this laptop's memory; the base says 10 |
+
+**The base declares no `volumes:`.** `ml-service` still mounts `model`, so applying the
+base alone is rejected by the API server (`volumeMounts[0].name: Not found: "model"`).
+That is deliberate: no environment can deploy without saying where the model comes from.
+
+**Kustomize, not Helm, for our own manifests.** We aren't distributing a chart or
+templating many values. Kustomize keeps the manifests plain, valid YAML, and patches stay
+small. Helm remains for third-party software (Prometheus, the adapter).
+
+**Verified as a pure refactor:** `kubectl diff -k k8s/overlays/local` was empty (exit 0),
+and `kubectl apply -k` reported every object `unchanged`. To check the diff wasn't
+trivially empty, changing one tag in the overlay made it show exactly that image line.
+
+**One behaviour change in the workflow:** the HPA now ships with everything else in one
+`apply -k`. On a fresh cluster it exists before prometheus-adapter is installed; it shows
+`TARGETS <unknown>` and holds `minReplicas` until the metric appears, which is harmless.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1226,9 +1262,10 @@ Lessons:
 - Autoscaling on queue depth: Prometheus scrapes the workers, prometheus-adapter serves
   `worker_queue_depth` through the Kubernetes API, and an HPA scales 2–3 pods on it
 - Clean shutdown of every container: a pod is removed in ~5s, not ~97s
+- An abandoned generation stops within a token and releases the model lock
+- Manifests as a Kustomize base plus a kind overlay; one `kubectl apply -k`
 
 ### 10.2 What Is Not Yet Built
-- Kustomize layout (Phase 5 — remaining, see §7)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
@@ -1240,7 +1277,8 @@ Lessons:
 
 ### 10.3 Immediate Next Action
 ```
-1. Kustomize base/ + overlays/local (last Phase 5 task)
+0. DECIDE: rented GPU instance, or vLLM CPU-backend source build? (§8)
+1. Then: BackendType.VLLM behind the existing engine seam
 ```
 
 ---
@@ -1261,11 +1299,11 @@ abandoned generations in place.
 ✅ Phase 2 — Worker wired to Python (real inference, single process)
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
-🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
+✅ Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
              ordering, probes, scale-up discovery, autoscaling, clean shutdown,
-             cancellable generation done; Kustomize layout remaining)
+             cancellable generation, Kustomize base/overlays)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: Kustomize base/ + overlays/local.
+Next: Phase 6 (vLLM) — first decide on hardware (GPU rental vs CPU build).
 The dynamic batcher was evaluated and cancelled — see §9.8.

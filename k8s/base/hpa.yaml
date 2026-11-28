@@ -8,8 +8,8 @@ spec:
     kind: Deployment
     name: inference-pair
   minReplicas: 2
-  # This laptop's limit: each pod holds ~1GB and Windows has little to spare.
-  maxReplicas: 3
+  # Generic ceiling; overlays lower it to what their nodes can hold.
+  maxReplicas: 10
   metrics:
     - type: Pods
       pods:
