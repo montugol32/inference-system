@@ -32,7 +32,7 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is IN PROGRESS.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker v0.5.4 + ML v0.5.5 as a native sidecar, spread across
+  Deployment (worker v0.5.4 + ML v0.5.7 as a native sidecar, spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
   frontend v0.5.2 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
@@ -44,9 +44,8 @@ A production-quality, containerized distributed ML inference system.
 
 ## On the horizon (in order)
 
-1. **Kubernetes, remaining** (Phase 5): cancellable generation in the ML
-   service (next; ship `ENV PYTHONUNBUFFERED=1` in the same image);
-   Kustomize base/overlays.
+1. **Kubernetes, remaining** (Phase 5): Kustomize base/overlays (last task;
+   cancellable generation shipped in ML v0.5.6/v0.5.7).
 2. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
    on this machine, so it needs a rented GPU instance or a CPU-backend source
    build. Don't start the code until that's settled.
@@ -106,9 +105,9 @@ A production-quality, containerized distributed ML inference system.
   handler for (§4.4).** The ML service needed an explicit SIGTERM handler
   (v0.5.5) — without it, pod removal took ~97s and ended in SIGKILL. Any new
   process that runs as a container's main command needs one too.
-- **ML service `print()` output is buffered** until the process exits, so it
-  doesn't show in `kubectl logs` while running; use `logger` (stderr) or set
-  `PYTHONUNBUFFERED=1`. Don't conclude a `print()` line "didn't run" from logs.
+- **ML images before v0.5.6 buffer `print()` output** until the process exits;
+  v0.5.6+ sets `PYTHONUNBUFFERED=1`. Keep it in `ml/Dockerfile`, and on an older
+  image don't conclude a `print()` line "didn't run" from logs.
 - **`kubectl diff -f <file>`** shows exactly what an apply would change;
   `--dry-run=server` can say `configured` when nothing would.
 - **Validate manifests with `kubectl apply --dry-run=server`** before a real

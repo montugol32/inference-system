@@ -191,8 +191,8 @@ kind create cluster --config k8s/kind-cluster.yaml
 # kind nodes cannot see host images: build with a version tag, then load
 docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.5.5       -f ml/Dockerfile .
-for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.5; do
+docker build -t inference-ml:v0.5.7       -f ml/Dockerfile .
+for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.7; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -275,10 +275,10 @@ bin/            Built binaries (gitignored)
 **Working:** full Docker stack, real LLM inference end-to-end, bounded queue with backpressure,
 frontend shed-retry across workers, Prometheus metrics on all Go services, graceful shutdown with
 queue drain, local Kubernetes deployment with gRPC load balancing across pods, ordered pod startup,
-warm-up-gated readiness probes, autoscaling on queue depth, and clean shutdown of every container
-(a pod is removed in ~5s).
+warm-up-gated readiness probes, autoscaling on queue depth, clean shutdown of every container
+(a pod is removed in ~5s), and cancellation of generations whose caller gave up.
 
-**Not yet built:** cancelling an in-progress generation when its caller gives up, router service
+**Not yet built:** router service
 (model-aware routing, circuit breakers), API gateway (auth, rate limiting, TLS), streaming
 responses, multi-modal support
 beyond LLM.

@@ -10,8 +10,8 @@ inference verified end-to-end in both. Phase 4 is complete. Phase 5 (Kubernetes)
 progress: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
 Service, startup ordering, warm-up-gated readiness and liveness, discovery of
 scaled-up pods, autoscaling on queue depth (Prometheus + prometheus-adapter + HPA),
-and clean ML service shutdown are done; cancellable generation and a Kustomize layout
-remain.
+clean ML service shutdown and cancellable generation are done; a Kustomize layout
+remains.
 
 ---
 
@@ -404,24 +404,48 @@ without the required `grace` argument, which raises `TypeError`.
 
 The 10s grace fits inside the pod's 90s budget after the worker's 60s drain; with the
 sidecar ordering (§9.17) nothing is normally in flight by the time the ML service is
-signalled. If an inference *were* in flight, `grace` cancels the RPC but llama.cpp keeps
-generating and Python waits for that thread before exiting (see the next gap).
+signalled. If an inference *were* in flight, `grace` cancels the RPC, and cancellable
+generation (below) stops llama.cpp within a token, so Python exits promptly.
+
+**Cancellable generation (image v0.5.6, log line v0.5.7):** when the caller gives up,
+generation stops and the model lock is released. Before this, `InferBatch` checked
+`context.is_active()` only once, before inference; llama.cpp then ran to completion
+holding the lock, and the next request waited for output nobody would read.
+
+- `ml_service.py` passes `should_stop=lambda: not context.is_active()` into the engine.
+  The engine takes a plain `Callable[[], bool]`, not the gRPC context, so it stays
+  transport-agnostic (a vLLM backend or a test can pass anything).
+- `generate()` checks `should_stop` right after acquiring the lock (a caller that left
+  while queued skips the model, prefill included), and passes it to llama.cpp as
+  `stopping_criteria`, which llama-cpp-python 0.2.90 calls after **every sampled
+  token** (`llama.py:830`). After generation it checks again, because `finish_reason`
+  is `"stop"` both for a natural end and for a criterion stop.
+- A cancelled result has `error="cancelled"` and logs as a warning, with how far it got:
+  `Cancelled after 59 tokens in 2960ms (waited 0ms for model lock)`.
+- `tokens_generated` is now `usage.completion_tokens` from llama.cpp (it was a word count).
+
+Measured on kind (one pod; a client with `--timeout 3s`, then a normal request):
+
+| | v0.5.5 | v0.5.6, model cold | v0.5.6+, model warm |
+|---|---|---|---|
+| Abandoned request held the lock | 35.2s (ran to completion) | 8.5s | 2.9s (= the client's deadline) |
+| Next request `waited` | 30966ms | 5195ms | **0ms** |
+
+The criterion runs only *after* a token, so prompt prefill and the first token can't
+be interrupted. On a warm model that is milliseconds; after idle on this machine the
+first token can take seconds (see first-inference latency in §6.5), and a cancel waits
+for it.
 
 **Known gaps:**
 - Handlers are installed only after the model loads and the server starts, so a pod
   deleted during its first ~15s still ignores SIGTERM and waits out the grace period.
   Rare; not worth a separate startup-phase handler yet.
-- **`print()` output is invisible until exit.** `inference_engine.py` uses `print()`,
-  and Python block-buffers stdout when it isn't a terminal, as in any container. Those
-  lines only reach `kubectl logs` when the process exits cleanly (they appeared 27 min
-  late, right after "ML service stopped"); under SIGKILL they were lost. `logger` output
-  goes to stderr, which isn't buffered, so it is unaffected. Fix: `ENV
-  PYTHONUNBUFFERED=1` in `ml/Dockerfile`, or switch the `print()` calls to `logger`.
-  Bundled with the next ML image change.
-- Generation can't be cancelled. `InferBatch` checks `context.is_active()` only before
-  inference starts. When a caller gives up mid-generation, llama.cpp keeps going and holds
-  the model lock; the next request then waits for work nobody will read (measured 14–21s
-  on kind).
+- Prefill and the first token are not cancellable (above).
+
+**Unbuffered stdout (v0.5.6):** `ENV PYTHONUNBUFFERED=1` in `ml/Dockerfile`. Before it,
+`inference_engine.py`'s `print()` lines were block-buffered (stdout is not a terminal in
+a container) and reached `kubectl logs` only at clean exit — once 27 min late — or never
+under SIGKILL. `logger` writes to stderr, which was never buffered.
 
 ---
 
@@ -608,8 +632,8 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 # Versioned tags only, never :latest — new code gets a new tag.
 docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.5.5       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.5; do
+docker build -t inference-ml:v0.5.7       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
+for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.7; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -759,7 +783,8 @@ vLLM is not (§8). Run instructions in §6.5.
 | HPA on `worker_queue_depth` | ✅ Done | 2–3 replicas, target 2 waiting per pod; scaled up and back down as predicted (§9.21) |
 | ML service SIGTERM handler | ✅ Done | image v0.5.5; pod removal ~97s → 4.96s (§4.4) |
 | Kustomize `base/` + `overlays/local` | 📋 | manifests are flat files today |
-| Cancellable generation | 📋 Next | abandoned generations hold the model lock (§4.4); bundle `PYTHONUNBUFFERED=1` with it |
+| Cancellable generation | ✅ Done | image v0.5.6/v0.5.7; next request's lock wait 30966ms → 0ms (§4.4) |
+| Unbuffered ML stdout | ✅ Done | `PYTHONUNBUFFERED=1`; `print()` lines appear live in `kubectl logs` |
 
 ### 📋 Phase 6: vLLM Backend
 Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
@@ -781,12 +806,12 @@ JSON logging.
 
 ### Now (Phase 5 — Kubernetes, remaining)
 ```
-1. Cancellable generation in the ML service (+ unbuffered stdout)
-2. Restructure k8s/ into Kustomize base/ + overlays/local
+1. Restructure k8s/ into Kustomize base/ + overlays/local
 ```
 Done so far: cluster, two-container Pod, Deployment, headless Service + round_robin,
 native-sidecar startup ordering, warm-up-gated readiness, liveness, discovery of
-scaled-up pods (MaxConnectionAge), autoscaling on queue depth.
+scaled-up pods (MaxConnectionAge), autoscaling on queue depth, clean ML shutdown,
+cancellable generation.
 
 ### Next (Phase 6 — vLLM)
 ```
@@ -1203,8 +1228,6 @@ Lessons:
 - Clean shutdown of every container: a pod is removed in ~5s, not ~97s
 
 ### 10.2 What Is Not Yet Built
-- Cancellable generation in the ML service (§4.4)
-- ML service `print()` output is buffered until exit (§4.4)
 - Kustomize layout (Phase 5 — remaining, see §7)
 - vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
 - Router service (no model-aware selection)
@@ -1217,21 +1240,19 @@ Lessons:
 
 ### 10.3 Immediate Next Action
 ```
-1. Cancellable generation: stream tokens from llama.cpp and stop when the gRPC caller
-   is gone, so an abandoned request releases the model lock
-2. In the same ML image: ENV PYTHONUNBUFFERED=1
-3. Then: Kustomize base/ + overlays/local
+1. Kustomize base/ + overlays/local (last Phase 5 task)
 ```
 
 ---
 
 ## Summary
 
-As of 2026-09-27, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-11-28, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
 backpressure, Prometheus metrics, graceful shutdown of every container, gRPC load
 balancing across pods, ordered pod startup and shutdown, warm-up-gated readiness,
-automatic discovery of scaled-up pods, and autoscaling on queue depth in place.
+automatic discovery of scaled-up pods, autoscaling on queue depth, and cancellation of
+abandoned generations in place.
 
 **Milestone log:**
 ```
@@ -1241,10 +1262,10 @@ automatic discovery of scaled-up pods, and autoscaling on queue depth in place.
 ✅ Phase 3 — Full Docker stack (7 services, 1:1 mapping, healthchecks, compose)
 ✅ Phase 4 — Production hardening (bounded queue, backpressure, metrics, drain)
 🔨 Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
-             ordering, probes, scale-up discovery, autoscaling, clean shutdown
-             done; cancellable generation and Kustomize layout remaining)
+             ordering, probes, scale-up discovery, autoscaling, clean shutdown,
+             cancellable generation done; Kustomize layout remaining)
 📋 Phase 6 — vLLM backend (blocked on GPU decision)
 ```
 
-Next: cancellable generation in the ML service.
+Next: Kustomize base/ + overlays/local.
 The dynamic batcher was evaluated and cancelled — see §9.8.

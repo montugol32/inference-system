@@ -73,6 +73,7 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             max_tokens=max_token,
             temperature=temperature,
             top_p=top_p,
+            should_stop=lambda: not context.is_active(),
         )
 
         results = []
@@ -85,7 +86,14 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             )
             results.append(proto_result)
 
-            if result.error:
+            if result.error == "cancelled":
+                # Not a fault: the caller left. tokens/time show how far generation
+                # got before it stopped (0 tokens = cancelled before the first token).
+                logger.warning(
+                    f"[{i+1}/{len(promts)}] Cancelled after {result.tokens_generated} tokens "
+                    f"in {result.time_ms}ms (waited {result.wait_ms}ms for model lock)"
+                )
+            elif result.error:
                 logger.error(f"[{i+1}/{len(promts)}] Error:{result.error}")
             else:
                 logger.info(

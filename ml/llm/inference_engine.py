@@ -3,12 +3,12 @@ LLM Inference Engine
 """
 import threading
 import time
-from typing import List, Optional
+from typing import Callable, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
 try:
-    from llama_cpp import Llama
+    from llama_cpp import Llama, StoppingCriteriaList
     LLAMA_CPP_AVAILABLE = True
 except ImportError:
     LLAMA_CPP_AVAILABLE = False
@@ -70,51 +70,77 @@ class LLMInferenceEngine:
         )
         print(f"Model loaded succussfully (threads={self.config.n_thread},gpu_layres={self.config.n_gpu_layer})")
 
-    def generate(self,prompt: str,max_tokens: Optional[int]=None, temperature: Optional[float]=None,top_p: Optional[float]=None) ->InferenceResult:
+    def generate(self, prompt: str, max_tokens: Optional[int] = None,
+                 temperature: Optional[float] = None, top_p: Optional[float] = None,
+                 should_stop: Optional[Callable[[], bool]] = None) -> InferenceResult:
         lock_start = time.time()
         max_tokens = max_tokens or self.config.max_token
         temperature = temperature or self.config.temprature
         top_p = top_p or self.config.top_p
 
         with self._model_lock:
-            wait_ms = int((time.time()-lock_start)*1000)
+            wait_ms = int((time.time() - lock_start) * 1000)
+
+            # The caller may have given up while we waited for the lock.
+            # Skip the model entirely, including prompt prefill.
+            if should_stop is not None and should_stop():
+                return InferenceResult(
+                    text="", tokens_generated=0, time_ms=0,
+                    token_per_second=0, error="cancelled", wait_ms=wait_ms,
+                )
+
+            # llama.cpp calls this after every generated token; returning
+            # True ends generation there and returns what it has so far.
+            stopping_criteria = None
+            if should_stop is not None:
+                stopping_criteria = StoppingCriteriaList(
+                    [lambda input_ids, logits: should_stop()]
+                )
+
             start_time = time.time()
             try:
                 output = self.model(
                     prompt,
-                    max_tokens = max_tokens,
-                    temperature = temperature,
-                    top_p =top_p,
-                    echo=False
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    echo=False,
+                    stopping_criteria=stopping_criteria,
                 )
                 generate_text = output['choices'][0]['text']
-                elapsed_time = int((time.time()-start_time)*1000)
+                elapsed_time = int((time.time() - start_time) * 1000)
 
-                tokens_generated = len(generate_text.split())
-                tokens_per_second = (tokens_generated/elapsed_time)*1000 if elapsed_time>0 else 0
+                # Real token count from llama.cpp, not a word count.
+                tokens_generated = output['usage']['completion_tokens']
+                tokens_per_second = (tokens_generated / elapsed_time) * 1000 if elapsed_time > 0 else 0
+
+                # finish_reason is "stop" for both a natural end and our
+                # criterion, so ask should_stop again to tell them apart.
+                cancelled = should_stop is not None and should_stop()
 
                 return InferenceResult(
                     text=generate_text,
                     tokens_generated=tokens_generated,
                     time_ms=elapsed_time,
                     token_per_second=tokens_per_second,
-                    error=None,
+                    error="cancelled" if cancelled else None,
                     wait_ms=wait_ms,
                 )
             except Exception as e:
-                elapsed_time = int((time.time()-start_time)*1000)
+                elapsed_time = int((time.time() - start_time) * 1000)
                 return InferenceResult(
-                    text="",
-                    tokens_generated=0,
-                    time_ms=elapsed_time,
-                    token_per_second=0,
-                    error=str(e),
-                    wait_ms=wait_ms,
+                    text="", tokens_generated=0, time_ms=elapsed_time,
+                    token_per_second=0, error=str(e), wait_ms=wait_ms,
                 )
-    def generate_batch(self,prompts: List[str],max_tokens: Optional[int]=None , temperature: Optional[int]=None , top_p : Optional[int]=None)->List[InferenceResult]:
-        results=[]
-        for i,prompt in enumerate(prompts):
+    
+    def generate_batch(self, prompts: List[str], max_tokens: Optional[int] = None,
+                       temperature: Optional[float] = None, top_p: Optional[float] = None,
+                       should_stop: Optional[Callable[[], bool]] = None) -> List[InferenceResult]:
+        results = []
+        for i, prompt in enumerate(prompts):
+            if should_stop is not None and should_stop():
+                print(f"Batch cancelled after {i}/{len(prompts)} prompts")
+                break
             print(f"Processing prompt {i+1}/{len(prompts)}")
-            result = self.generate(prompt,max_tokens,temperature,top_p)
-            results.append(result)
+            results.append(self.generate(prompt, max_tokens, temperature, top_p, should_stop))
         return results

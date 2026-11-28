@@ -2,6 +2,7 @@
 # python:3.11-slim is small but still has pip and a working libc.
 # We need slim, not alpine — llama-cpp-python's C++ compile fails on musl libc.
 FROM python:3.11-slim
+ENV PYTHONUNBUFFERED=1
 
 # ── Build tools ───────────────────────────────────────────────────────────────
 # llama-cpp-python==0.2.90 has no pre-built wheel for linux/amd64 by default.
