@@ -46,9 +46,11 @@ A production-quality, containerized distributed ML inference system.
 
 ## On the horizon (in order)
 
-1. **vLLM backend** (Phase 6). Blocked on a hardware decision — there is no GPU
-   on this machine, so it needs a rented GPU instance or a CPU-backend source
-   build. Don't start the code until that's settled.
+1. **vLLM backend** (Phase 6 = milestones M1–M3 in `PHASE6_PLAN.md`; M4–M5,
+   Kubernetes on a GPU and the HPA metric, are a later version).
+   No GPU on this machine: develop and measure on Google Colab (T4, L4 was
+   unavailable; always `dtype=float16`). A rented GPU VM is only needed for
+   the later M4–M5. Disconnect the Colab runtime after each session.
 2. Router service, then API gateway.
 3. Update `project_2.md` again at each milestone
 

@@ -11,7 +11,7 @@ delivered: cluster, two-container Pod, Deployment, gRPC load balancing via a hea
 Service, startup ordering, warm-up-gated readiness and liveness, discovery of
 scaled-up pods, autoscaling on queue depth (Prometheus + prometheus-adapter + HPA),
 clean ML service shutdown, cancellable generation, and a Kustomize base/overlay layout.
-Next is Phase 6 (vLLM), blocked on a hardware decision.
+Next is Phase 6 (vLLM), planned in `PHASE6_PLAN.md`.
 
 ---
 
@@ -798,9 +798,12 @@ vLLM is not (§8). Run instructions in §6.5.
 
 ### 📋 Phase 6: vLLM Backend
 Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
-provides the seam. Brings real continuous batching (§9.8). **Blocked on a hardware
-decision:** no GPU on the current box, so this needs either a rented GPU instance or
-a CPU-backend source build. Inverts the `--processors = 1` rule (§9.9).
+provides the seam. Brings real continuous batching (§9.8). Changes the
+`--processors = 1` rule to `--processors ≤ max_num_seqs` (§9.9). **Hardware decided
+2026-11-28:** Google Colab (T4) for development and measurement, a rented GPU VM only
+for the Kubernetes part. Phase 6 = milestones M1–M3; M4–M5 (Kubernetes on a GPU,
+HPA metric) are a later version. Full plan and first measurements:
+[`PHASE6_PLAN.md`](PHASE6_PLAN.md).
 
 ### 📋 Phase 7: Routing Layer + Observability
 Router service (`cmd/router`) — model-aware selection, health checking, circuit
@@ -822,12 +825,13 @@ cancellable generation, Kustomize base/ + overlays/local.
 
 ### Next (Phase 6 — vLLM)
 ```
-0. DECIDE FIRST: rented GPU instance, or CPU-backend source build?
-   No GPU on the current box — this is what blocks the phase, not the code.
-1. Add BackendType.VLLM behind the existing enum seam in inference_engine.py
-2. Raise --processors above 1 for that backend (continuous batching needs
-   many in-flight requests per replica — see §9.9)
-3. Re-measure: throughput per replica, p99 latency, tokens/s
+Hardware decided: Colab T4 for M1–M3, rented GPU VM for M4–M5. Details: PHASE6_PLAN.md
+M1. grpc.aio ML server, llama.cpp only — pure refactor (laptop + kind)
+M2. VLLMBackend on AsyncLLM + --backend flag (Colab)
+M3. Full chain in Colab; sweep --processors × max_num_seqs
+Later version (not Phase 6):
+M4. vLLM on Kubernetes with a GPU: overlays/gpu (rented VM)
+M5. HPA metric for a batching backend (processor utilization)
 ```
 
 ### Longer-term
@@ -1266,7 +1270,7 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 - Manifests as a Kustomize base plus a kind overlay; one `kubectl apply -k`
 
 ### 10.2 What Is Not Yet Built
-- vLLM backend / GPU execution (Phase 6 — blocked on hardware decision)
+- vLLM backend / GPU execution (Phase 6 — planned, `PHASE6_PLAN.md`)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
 - Grafana dashboards, tracing, structured JSON logging
@@ -1277,8 +1281,8 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 
 ### 10.3 Immediate Next Action
 ```
-0. DECIDE: rented GPU instance, or vLLM CPU-backend source build? (§8)
-1. Then: BackendType.VLLM behind the existing engine seam
+1. Phase 6 M1: convert ml_service.py to grpc.aio (llama.cpp only), image v0.6.0
+   — see PHASE6_PLAN.md
 ```
 
 ---
@@ -1302,8 +1306,8 @@ abandoned generations in place.
 ✅ Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
              ordering, probes, scale-up discovery, autoscaling, clean shutdown,
              cancellable generation, Kustomize base/overlays)
-📋 Phase 6 — vLLM backend (blocked on GPU decision)
+📋 Phase 6 — vLLM backend (planned: PHASE6_PLAN.md)
 ```
 
-Next: Phase 6 (vLLM) — first decide on hardware (GPU rental vs CPU build).
+Next: Phase 6 (vLLM), milestone M1 — see PHASE6_PLAN.md.
 The dynamic batcher was evaluated and cancelled — see §9.8.
