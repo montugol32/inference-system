@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 6 is done (as with
 `ARCHITECTURE_PHASE4.md`), so two documents never describe the same system.
 **Written:** 2026-11-28
-**Status:** 🔨 In progress. M1 ✅ (2026-11-29, image v0.6.0); M2 ✅ (2026-11-29, Colab T4); M3 next.
+**Status:** 🔨 In progress. M1 ✅ (2026-11-29, image v0.6.0); M2 ✅ (2026-11-29, Colab T4); M3 in progress (step 1 ✅ warm-up).
 **Scope:** Phase 6 is **M1–M3**. M4 (vLLM on Kubernetes with a GPU) and M5 (HPA metric)
 are deferred to a later version; their notes are kept in §5 so the design work isn't lost.
 
@@ -247,6 +247,38 @@ Each milestone has a prediction, written before the run, and a done check.
     level, with no `jit_monitor` warnings in `ml.log`.
   - **Later, for Kubernetes:** a persistent `TRITON_CACHE_DIR` volume would let
     restarted pods skip the compilation.
+  - **✅ Result (2026-11-29, T4).** `--vllm-warmup-sizes` (default
+    `1,2,3,7,8,16,31,32,64`; `""` disables) runs before the server listens. Each run
+    used its own empty `TRITON_CACHE_DIR`:
+
+    | | A: no warm-up | B: warm-up, empty Triton cache | C: warm-up, B's cache |
+    |---|---|---|---|
+    | `engine ready` | 99s | 47s | 23s |
+    | warm-up | — | 16s | 3s |
+    | to `listening` | 120s | ~63s + imports | 40s |
+    | first batch of 8: first token | **5957ms** | 61ms | — |
+    | JIT warnings after listening | 4 | **0** | 0 |
+
+    - **The stall is one-time per process.** In A, only the first multi-sequence
+      batch paid it; the repeated 8s were 48–65ms. M2's second stall (cancel test,
+      `max_tokens=512`, new client process) didn't recur in this sweep and wasn't
+      re-tested.
+    - **Two caches matter, not one.** A → B dropped `engine ready` 99 → 47s through
+      vLLM's own compile cache (`~/.cache/vllm`, filled by A). B → C dropped it again,
+      47 → 23s, and warm-up 16 → 3s, through the Triton cache, because engine startup
+      compiles Triton kernels too.
+    - **Estimated fully cold start with warm-up: ~140s** (A's 120s + ~16s or more of
+      compilation; not measured). With both caches warm: 40s.
+    - **For M4:** warm-up is required; the startupProbe must cover a ~140s cold start;
+      and persistent volumes for `TRITON_CACHE_DIR` and `~/.cache/vllm` would cut pod
+      startup ~3.5×.
+    - **Gap found: an orphaned engine.** The SIGTERM handler is installed only after
+      startup. A SIGTERM during vLLM's ~2-minute startup kills Python before
+      `shutdown()` can run, and the `EngineCore` child process survives, holding
+      13 GB of GPU. A second server then fails with CUDA OOM (seen in run C's first
+      attempt). In a container the kernel kills every process when the main one
+      exits, so this mainly bites bare processes (Colab). Fix later: install the
+      handler before the engine starts.
 - Build the Go binaries static (`CGO_ENABLED=0 go build`) on the laptop, upload them,
   and run ML, worker and frontend as background processes in the notebook.
 - Sweep `--processors` × `--max-num-seqs` ∈ {1, 16, 64, 128}, with
@@ -268,7 +300,9 @@ Not part of Phase 6. Kept here so the design isn't lost.
   - `--backend vllm` and its flags;
   - `resources.limits: nvidia.com/gpu: 1` on the ML sidecar;
   - the model from an HF cache volume, not `hostPath`;
-  - a startupProbe budget ≥ 300s, since startup measured ~2 min;
+  - a startupProbe budget ≥ 300s: a cold start is ~140s with warm-up (M3 step 1);
+  - persistent volumes for `TRITON_CACHE_DIR` and `~/.cache/vllm`: startup 140s → 40s
+    when the caches are warm (M3 step 1);
   - worker `--processors 64` and `--queue-size 256`.
 - The base stays unchanged. If the base needs editing for this, the split in §9.22 was
   wrong; record why.

@@ -437,8 +437,12 @@ How the vLLM path differs from llama.cpp:
 
 Measured on a Colab T4 with `bench_ml.py`: **3145 tok/s at 64 in flight**, 90% of
 offline `LLM.generate`, against 19 tok/s for llama.cpp on the laptop. Known issue: on
-a T4, Triton compiles kernels during live requests, so 8 requests at once waited ~4s
-for the first token. Details and the fix plan are in `PHASE6_PLAN.md` (M2 result, M3).
+a T4, Triton compiles kernels on first use per shape, so without warm-up the first
+batch of 8 waited ~6s for its first token. Fixed in M3: `--vllm-warmup-sizes` runs
+concurrent batches of 1–64 before the server listens. After that, the first token
+arrives in ≤107ms at every size, with no JIT warnings. With vLLM's and Triton's caches
+warm, startup is 40s; a cold start is ~140s (estimated). Details in `PHASE6_PLAN.md`
+(M3 step 1).
 
 **Shutdown (image v0.5.5):** SIGTERM and SIGINT call `server.stop(grace=10)`;
 `wait_for_termination()` then returns and Python exits 0. This matters because the
@@ -875,7 +879,7 @@ cancellable generation, Kustomize base/ + overlays/local.
 Hardware decided: Colab T4 for M1–M3, rented GPU VM for M4–M5. Details: PHASE6_PLAN.md
 M1. ✅ grpc.aio ML server, llama.cpp only — pure refactor (laptop + kind), image v0.6.0
 M2. ✅ VLLMBackend on AsyncLLM + --backend flag (Colab T4): 3145 tok/s at 64 in flight
-M3. Full chain in Colab; sweep --processors × max_num_seqs
+M3. Full chain in Colab; sweep --processors × max_num_seqs (step 1 ✅: vLLM warm-up)
 Later version (not Phase 6):
 M4. vLLM on Kubernetes with a GPU: overlays/gpu (rented VM)
 M5. HPA metric for a batching backend (processor utilization)
@@ -1328,8 +1332,8 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 6 M3: first remove the T4 Triton JIT stalls (warm-up over batch sizes),
-   then the full chain in Colab and the --processors × --max-num-seqs sweep
+1. Phase 6 M3 step 2: full chain in Colab (client → frontend → worker → vLLM) and
+   the --processors × --max-num-seqs sweep
    — see PHASE6_PLAN.md
 ```
 
