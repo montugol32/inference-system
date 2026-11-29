@@ -16,6 +16,7 @@ except ImportError:
 
 class BackendType(Enum):
     LLAMA_CPP = "llama_cpp"
+    VLLM = "vllm"
 
 @dataclass
 class LLMConfig:
@@ -39,6 +40,9 @@ class InferenceResult:
     # Time spent waiting for the model lock before inference could start. Non-zero
     # means requests are queueing behind each other inside this ML service.
     wait_ms : int = 0
+    # vLLM only: time from submitting the request to its first token. vLLM has no
+    # model lock, so this replaces wait_ms as the "how long did it queue" signal.
+    ttft_ms : int = 0
 
 class LLMInferenceEngine:
     """

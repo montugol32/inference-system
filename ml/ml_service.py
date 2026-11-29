@@ -24,38 +24,53 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 class MLService(ml_service_pb2_grpc.MLServiceServicer):
-    def __init__(self,model_path:str,n_threads:int=4,n_gpu_layer:int=0):
-        logger.info(f"Initializing ML service")
-        logger.info(f" Model: {model_path}")
-        logger.info(f"Thread: {n_threads}")
-        logger.info(f" GPU layers: {n_gpu_layer}")
+    def __init__(self, args):
+        self.backend = BackendType(args.backend)
+        # A .gguf path for llama.cpp, a Hugging Face id for vLLM; keep the last part.
+        self.model_name = args.model.rstrip('/').split('/')[-1]
+        self.n_threads = args.threads if self.backend is BackendType.LLAMA_CPP else 0
+        self.n_gpu_layer = args.gpu_layer if self.backend is BackendType.LLAMA_CPP else 0
 
-        config = LLMConfig(
-            model_path=model_path,
-            backend=BackendType.LLAMA_CPP,
-            max_token=512,
-            temprature=0.7,
-            n_thread=n_threads,
-            n_gpu_layer=n_gpu_layer,
-        )
+        logger.info(f"Initializing ML service (backend={self.backend.value})")
+        logger.info(f" Model: {args.model}")
 
-        self.engine = LLMInferenceEngine(config)
-        self.model_name = model_path.split('/')[-1]
-        self.n_threads=n_threads
-        self.n_gpu_layer=n_gpu_layer
+        self.engine = None   # llama.cpp
+        self.vllm = None     # vLLM
+        if self.backend is BackendType.VLLM:
+            # Imported here, not at the top: the CPU image has no vLLM installed.
+            from llm.vllm_engine import VLLMEngine
+            self.vllm = VLLMEngine(
+                model=args.model,
+                dtype=args.dtype,
+                max_num_seqs=args.max_num_seqs,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                max_model_len=args.max_model_len,
+            )
+        else:
+            logger.info(f"Thread: {args.threads}")
+            logger.info(f" GPU layers: {args.gpu_layer}")
+            config = LLMConfig(
+                model_path=args.model,
+                backend=BackendType.LLAMA_CPP,
+                max_token=512,
+                temprature=0.7,
+                n_thread=args.threads,
+                n_gpu_layer=args.gpu_layer,
+            )
+            self.engine = LLMInferenceEngine(config)
 
         logger.info(f"ML service ready: {self.model_name}")
-    
+
     async def Health(self, request, context):
         return ml_service_pb2.HealthResponse(
             status="healthy",
             model_name=self.model_name,
             model_loaded=True,
-            backend="llama_cpp",
+            backend=self.backend.value,
             n_threads=self.n_threads,
             n_gpu_layers=self.n_gpu_layer,
         )
-    
+
     async def InferBatch(self, request, context):
         batch_start = time.time()
         promts = request.prompts
@@ -66,31 +81,16 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
         temperature = request.temperature if request.temperature >0 else None
         top_p = request.top_p if request.top_p >0 else None
 
-        stop = threading.Event()
-
-        work = asyncio.ensure_future(asyncio.to_thread(
-            self.engine.generate_batch,
-            prompts=promts,
-            max_tokens=max_token,
-            temperature=temperature,
-            top_p=top_p,
-            should_stop=stop.is_set,
-        ))
-
-        try:
-            # shield: cancelling this handler must not cancel `work`, so we can
-            # still log how far the generation got once the thread stops.
-            inference_result = await asyncio.shield(work)
-        except asyncio.CancelledError:
-            logger.warning(f"Batch {batch_id}: caller gone, stopping generation")
-            stop.set()
-
-            def _log_when_done(f):
-                if not f.cancelled():  # cancelled only by asyncio.run's exit cleanup
-                    self._log_results(f.result(), len(promts))
-
-            work.add_done_callback(_log_when_done)
-            raise
+        if self.backend is BackendType.VLLM:
+            # No thread, no lock: vLLM is async. A cancel raises CancelledError
+            # inside its generator, which aborts the request (vllm_engine.py).
+            inference_result = await self.vllm.generate_batch(
+                promts, max_token, temperature, top_p, batch_id
+            )
+        else:
+            inference_result = await self._generate_llama(
+                promts, max_token, temperature, top_p, batch_id
+            )
 
         results = [
             ml_service_pb2.InferResult(
@@ -111,6 +111,36 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             batch_time_ms=batch_time,
         )
 
+    async def _generate_llama(self, promts, max_token, temperature, top_p, batch_id):
+        # llama.cpp blocks, so it runs in a worker thread and the event loop stays
+        # free for other RPCs. When the caller cancels or its deadline passes,
+        # grpc.aio raises CancelledError here — but that does not stop the thread.
+        # Setting `stop` does: the engine checks it after every token, and right
+        # after it gets the model lock.
+        stop = threading.Event()
+        work = asyncio.ensure_future(asyncio.to_thread(
+            self.engine.generate_batch,
+            prompts=promts,
+            max_tokens=max_token,
+            temperature=temperature,
+            top_p=top_p,
+            should_stop=stop.is_set,
+        ))
+        try:
+            # shield: cancelling this handler must not cancel `work`, so we can
+            # still log how far the generation got once the thread stops.
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            logger.warning(f"Batch {batch_id}: caller gone, stopping generation")
+            stop.set()
+
+            def _log_when_done(f):
+                if not f.cancelled():  # cancelled only by asyncio.run's exit cleanup
+                    self._log_results(f.result(), len(promts))
+
+            work.add_done_callback(_log_when_done)
+            raise
+
     def _log_results(self, inference_result, n):
         for i, result in enumerate(inference_result):
             if result.error == "cancelled":
@@ -122,31 +152,43 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
                 )
             elif result.error:
                 logger.error(f"[{i+1}/{n}] Error:{result.error}")
+            elif self.backend is BackendType.VLLM:
+                logger.info(
+                    f"[{i+1}/{n}] {result.tokens_generated} tokens in {result.time_ms}ms "
+                    f"({result.token_per_second:.1f} tok/s, first token after {result.ttft_ms}ms)"
+                )
             else:
                 logger.info(
                     f"[{i+1}/{n}] {result.tokens_generated} tokens in {result.time_ms}ms "
                     f"({result.token_per_second:.1f} tok/s, waited {result.wait_ms}ms for model lock)"
                 )
-        
-     # We run as PID 1 in the container, and Linux drops signals PID 1 has no
+
+    def shutdown(self):
+        if self.vllm is not None:
+            logger.info("Shutting down vLLM engine")
+            self.vllm.shutdown()
+
+
+async def serve(args):
+    # No thread pool: grpc.aio runs handlers as asyncio tasks, so concurrency is
+    # not capped by a max_workers count (the old server allowed 10).
+    server = grpc.aio.server()
+
+    servicer = MLService(args)
+    ml_service_pb2_grpc.add_MLServiceServicer_to_server(servicer, server)
+
+    server.add_insecure_port(f'[::]:{args.port}')
+    await server.start()
+
+    logger.info(f"ML service listening on port {args.port}")
+    logger.info("Ready to serve inference request from go worker")
+
+    # We run as PID 1 in the container, and Linux drops signals PID 1 has no
     # handler for — without this, SIGTERM is ignored and the kubelet waits out
     # the full grace period before SIGKILL. A loop signal handler can't await,
     # so it starts server.stop() as a task.
-async def serve(port: int, model_path: str, n_threads: int = 4, n_gpu_layer: int = 0):
-    server = grpc.aio.server()
-
-    ml_service_pb2_grpc.add_MLServiceServicer_to_server(
-        MLService(model_path, n_threads, n_gpu_layer), server
-    )
-
-    server.add_insecure_port(f'[::]:{port}')
-    await server.start()
-
-    logger.info(f"ML service listening on port {port}")
-    logger.info("Ready to serve inference request from go worker")
-
     loop = asyncio.get_running_loop()
-    stop_tasks = [] 
+    stop_tasks = []  # keep a reference so the task isn't garbage-collected
 
     def _shutdown(sig: signal.Signals):
         if stop_tasks:
@@ -158,18 +200,28 @@ async def serve(port: int, model_path: str, n_threads: int = 4, n_gpu_layer: int
         loop.add_signal_handler(sig, _shutdown, sig)
 
     await server.wait_for_termination()
+    servicer.shutdown()
     logger.info("ML service stopped")
-        
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Python ML service')
     parser.add_argument('--port', type=int, default=50060, help='grpc port')
-    parser.add_argument('--model', type=str, required=True, help='path model file(.gguf)')
-    parser.add_argument('--threads', type=int, default=4, help='CPU threads')
-    parser.add_argument('--gpu-layer', type=int, default=0, help='GPU layers (0=CPU only)')
+    parser.add_argument('--backend', choices=[b.value for b in BackendType],
+                        default=BackendType.LLAMA_CPP.value, help='inference backend')
+    parser.add_argument('--model', type=str, required=True,
+                        help='llama_cpp: path to a .gguf file; vllm: Hugging Face model id')
+    # llama.cpp only
+    parser.add_argument('--threads', type=int, default=4, help='llama_cpp: CPU threads')
+    parser.add_argument('--gpu-layer', type=int, default=0, help='llama_cpp: GPU layers (0=CPU only)')
+    # vLLM only
+    parser.add_argument('--dtype', default='auto', help='vllm: weight dtype; float16 on a T4')
+    parser.add_argument('--max-num-seqs', type=int, default=64,
+                        help='vllm: sequences batched at once; keep the worker\'s --processors <= this')
+    parser.add_argument('--gpu-memory-utilization', type=float, default=0.9,
+                        help='vllm: fraction of GPU memory for weights + KV cache')
+    parser.add_argument('--max-model-len', type=int, default=2048, help='vllm: context length')
 
     args = parser.parse_args()
 
-    asyncio.run(serve(args.port, args.model, args.threads, args.gpu_layer))
-
-        
-        
+    asyncio.run(serve(args))
