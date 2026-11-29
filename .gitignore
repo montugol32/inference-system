@@ -17,9 +17,10 @@ dist/
 vendor/
 go.work
 
-# Generated protobuf files (we regenerate these)
-*.pb.go
-*_grpc.pb.go
+# Generated protobuf Go files (*.pb.go) ARE committed, so a clean clone builds
+# without protoc. After editing a .proto, run `make proto` and commit the result.
+# Stray output of a protoc run without paths=source_relative (stale copies).
+/github.com/
 
 # IDE
 .vscode/
