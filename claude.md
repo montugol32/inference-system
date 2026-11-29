@@ -58,8 +58,8 @@ A production-quality, containerized distributed ML inference system.
    or the deferred M4–M5 (vLLM on Kubernetes with a GPU on a rented VM; design
    in `PHASE6_PLAN.md`).
 2. Router service, then API gateway.
-3. Small: a clean clone can't build Go (`*.pb.go` gitignored); commit them, or
-   make `build` depend on `proto`.
+3. Generated `*.pb.go` are committed (a clean clone builds). After editing a
+   `.proto`, run `make proto` and commit the result.
 4. Update `project_2.md` again at each milestone
 
 ## Working agreements

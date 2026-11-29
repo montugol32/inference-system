@@ -1369,9 +1369,6 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
 ### 10.2 What Is Not Yet Built
 - vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
-- A clean clone can't build the Go binaries: `*.pb.go` are gitignored, so `make proto`
-  (protoc + Go plugins) must run first. Fix: commit the generated files, or make `build`
-  depend on `proto`
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
 - Grafana dashboards, tracing, structured JSON logging
@@ -1385,7 +1382,7 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 Phase 6 (M1–M3) is complete. Choose the next step:
 1. Phase 7: router service + observability (Grafana, tracing, structured logs)
 2. M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
-3. Small: make a clean clone buildable (commit *.pb.go, or build depends on proto)
+3. ✅ Done: generated *.pb.go are committed; a clean clone builds
 ```
 
 ---
