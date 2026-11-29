@@ -862,10 +862,19 @@ the deferred M4–M5: [`PHASE6_PLAN.md`](PHASE6_PLAN.md).
 Defaults: worker `--processors 64`, ML `--max-num-seqs 64` (§9.23). The Kubernetes
 deployment still runs llama.cpp on kind; vLLM on Kubernetes is M4, in a later version.
 
-### 📋 Phase 7: Routing Layer + Observability
-Router service (`cmd/router`) — model-aware selection, health checking, circuit
-breaker; proto already defined. Grafana dashboards, OpenTelemetry tracing, structured
-JSON logging.
+### 📋 Phase 7: Observability, then Load-Aware Routing
+Planned in [`PHASE7_PLAN.md`](PHASE7_PLAN.md) (2026-11-29). Observability first:
+- **7.1** JSON logs with `request_id`/`trace_id`;
+- **7.2** OpenTelemetry tracing into Jaeger;
+- **7.3** a Grafana dashboard on the existing Prometheus.
+
+Then routing, built into the frontend:
+- **7.4** `round_robin` vs `least_request`, measured with one pod slowed;
+- **7.5** a circuit breaker in the worker's health status, read by the frontend's
+  client-side health checking.
+
+A separate router service is postponed: the frontend already discovers, balances and
+retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2).
 
 ### 📋 Phase 8: API Gateway
 `cmd/gateway` — auth (API keys), rate limiting (token bucket), request validation, TLS termination.
@@ -1379,10 +1388,9 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
 ### 10.3 Immediate Next Action
 ```
-Phase 6 (M1–M3) is complete. Choose the next step:
-1. Phase 7: router service + observability (Grafana, tracing, structured logs)
-2. M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
-3. ✅ Done: generated *.pb.go are committed; a clean clone builds
+1. Phase 7.1: structured JSON logs in frontend, worker and ML service
+   — see PHASE7_PLAN.md
+Later: M4–M5, vLLM on Kubernetes with a GPU (needs a rented GPU VM)
 ```
 
 ---
@@ -1411,5 +1419,5 @@ abandoned generations in place. A vLLM backend with continuous batching serves
              2865 tok/s per T4 replica; M4–M5 deferred)
 ```
 
-Next: choose between Phase 7 (router + observability) and M4–M5 (vLLM on Kubernetes).
+Next: Phase 7 (observability, then load-aware routing) — see PHASE7_PLAN.md.
 The dynamic batcher was evaluated and cancelled — see §9.8.

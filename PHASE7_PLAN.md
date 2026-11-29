@@ -1,0 +1,274 @@
+# Phase 7 Plan — Observability, then Load-Aware Routing
+
+**Type:** Forward-looking plan. Fold the results into `project_2.md` as each milestone
+lands, and turn this file into a stub when Phase 7 is done, so two documents never
+describe the same system.
+**Written:** 2026-11-29
+**Status:** 📋 Planned. Nothing built yet.
+**Where:** laptop + the kind cluster. Phase 7 needs no GPU and no Colab units; the
+kind deployment runs the llama.cpp backend.
+
+---
+
+## 1. Goal
+
+Two things the system can't do today:
+
+1. **See inside one request.** Metrics show totals per pod, but not where a single
+   request spent its time (frontend, worker queue, processor, model lock,
+   generation), and the logs are free-form text that can't be joined across the
+   three services.
+2. **Route by load.** The frontend sends requests round-robin, so a slow pod gets
+   the same share as a fast one, and a failing pod keeps receiving traffic until
+   Kubernetes notices.
+
+The order matters: observability first, because it is the measuring tool for the
+routing work.
+
+**Phase 7 is done when:**
+
+| # | Criterion | How it is measured |
+|---|---|---|
+| 1 | Every log line from the frontend, worker and ML service is JSON and carries `request_id` and `trace_id` | `kubectl logs … \| jq` follows one request across all three |
+| 2 | One trace shows a request from the frontend down to the model, with spans for queue wait, model-lock wait and generation | Jaeger UI, for a normal request and for a cancelled one |
+| 3 | A Grafana dashboard shows throughput, latency percentiles, queue depth, sheds and busy processors per pod, from the existing Prometheus | a load test is visible on it as it runs |
+| 4 | Routing policy chosen from a measured comparison, with one pod deliberately slowed | a table: p50, p95 and requests per pod for each policy |
+| 5 | A pod whose model fails is taken out of rotation faster than the readiness probe can do it, and returns when it recovers | timed fault injection, 0 failed client requests beyond those already in flight |
+
+---
+
+## 2. Decision: routing goes into the frontend, not a separate router service (2026-11-29)
+
+`proto/router/router.proto` describes a separate router between a gateway and the
+workers. Today the frontend already does most of a router's work: it discovers
+workers through DNS (headless Service), balances requests over them
+(`round_robin`), and retries a shed request on another worker under one deadline
+(§9.11, §9.14).
+
+A separate router would add a network hop and duplicate that logic. What it would add
+that is genuinely new is load-aware selection, circuit breaking and model-aware
+routing, and the first two fit in the frontend's gRPC client config. Model-aware
+routing only matters with two or more models, and this system serves one.
+
+**So:** the routing work lands in the frontend. The router service is postponed until
+there is a second model or a gateway that needs one. `router.proto` stays as the design
+for that day. Record this as a §9 decision in `project_2.md` when Phase 7 closes, as
+§9.8 did for the batcher.
+
+---
+
+## 3. What exists to build on
+
+| Piece | State today |
+|---|---|
+| Logging | stdlib `log` in Go, `logging` in Python; free text; `request_id` appears in some lines |
+| Metrics | Prometheus registries in every process (`internal/metrics/metrics.go`); the Prometheus server in namespace `monitoring` scrapes the worker pods (15s) |
+| Request id | the frontend sets it; the worker passes it to the ML service as `batch_id` |
+| Health | the worker serves `grpc.health.v1`: `""` turns SERVING after warm-up and drives the readiness probe; `"liveness"` drives the liveness probe |
+| Load balancing | the frontend's `grpc.WithDefaultServiceConfig` sets `round_robin` (`cmd/frontend/main.go:113`) |
+| Frontend → worker | the frontend learns which worker served a call via `grpc.Peer` (`main.go:68-69`) |
+| Laptop memory | ~6.4 GB available with the cluster running |
+
+---
+
+## 4. Design
+
+### 4.1 Structured logs (7.1)
+- **Go:** `log/slog` (stdlib since Go 1.21) with `slog.NewJSONHandler(os.Stdout, …)`.
+  No new dependency. Every line has `ts`, `level`, `msg`, `service`, and where known
+  `request_id`, `worker_id` and `trace_id`.
+- **Python:** a small `logging.Formatter` subclass that writes JSON. No new dependency.
+  It replaces the format string in `ml_service.py`. The `print()` lines in
+  `inference_engine.py` become `logger` calls.
+- **The key is `request_id`:** the frontend already creates it; it rides to the worker
+  in `PredictRequest` and to Python as `batch_id`. 7.2 adds `trace_id` next to it.
+
+### 4.2 Tracing (7.2)
+- **Backend:** Jaeger (`jaegertracing/jaeger`, v2, all-in-one, in-memory storage) as
+  one Deployment + Service in a new `observability` namespace. It accepts OTLP directly
+  on 4317 (gRPC) and 4318 (HTTP), so no separate collector is needed. UI on 16686 via
+  `kubectl port-forward`.
+- **Go:** the OpenTelemetry SDK with the OTLP gRPC exporter, and `otelgrpc` stats
+  handlers on the frontend's server and client and the worker's server and ML client.
+  These create spans and carry trace context in gRPC metadata automatically.
+- **Manual spans,** where the interesting time is:
+  - worker `queue.wait`: enqueue → dequeue. `QueuedRequest` already carries the
+    request context (`req.Ctx`), so the span parents correctly across goroutines;
+  - worker `ml.infer`: the `InferBatch` call;
+  - Python `model.lock_wait` and `model.generate` (llama.cpp), with token count and
+    `cancelled` as attributes.
+- **Python:** the OTel SDK with the **OTLP/HTTP exporter**, not gRPC. The gRPC exporter
+  pins its own `grpcio` range, and the ML image is on `grpcio==1.62.0`; HTTP avoids
+  that conflict. Server spans come from the grpc instrumentation's aio server
+  instrumentor. If its version needs a newer `grpcio`, fall back to extracting the
+  context from metadata by hand in `InferBatch`: a few lines, no instrumentation
+  package.
+- **Sampling:** 100%. Volume in kind is tiny. Write this down: it is the first thing to
+  change in a real deployment.
+- **Config:** standard OTel environment variables (`OTEL_EXPORTER_OTLP_ENDPOINT`,
+  `OTEL_SERVICE_NAME`), set in `k8s/base` and pointed at Jaeger in `overlays/local`. With
+  no endpoint set, tracing is off, so Docker Compose and local runs are unaffected.
+
+### 4.3 Dashboard (7.3)
+- **Grafana** from its Helm chart, pinned and fetched with curl + digest check like the
+  Prometheus charts (`claude.md`: Helm can't download on this network). Namespace
+  `monitoring`, no persistence, small resource limits.
+- **Provisioned, not clicked:** the Prometheus and Jaeger datasources come from the
+  chart values, and the dashboard JSON is committed at
+  `k8s/monitoring/dashboards/inference.json`. A fresh cluster gets the same dashboard.
+- **Panels:**
+  - requests/s by status code: `frontend_requests_total`;
+  - p50/p95/p99 from the `frontend_request_duration_seconds` histogram;
+  - `worker_queue_depth` and `worker_processors_busy` per pod;
+  - sheds: `worker_requests_rejected_total`;
+  - inference duration p95 and queue-wait p95 per pod;
+  - replicas: `count(up{…})` per job. kube-state-metrics is off, so this proxy will do.
+- **Check first:** whether the frontend's `/metrics` is scraped. The frontend pod may
+  lack the scrape annotations the worker pods have. If so, add them in 7.3.
+
+### 4.4 Load-aware routing (7.4)
+gRPC-Go v1.78 (already a dependency) ships the candidate policies; switching is a
+service-config change plus a blank import. A `--lb-policy` flag on the frontend
+selects one:
+
+| Policy | How it chooses | Needs |
+|---|---|---|
+| `round_robin` (today) | next worker in turn | — |
+| `least_request_experimental` | picks 2 workers at random, sends to the one with fewer RPCs outstanding *from this frontend* (power of two choices) | `import _ "google.golang.org/grpc/balancer/leastrequest"` |
+| `weighted_round_robin` (stretch) | weights by load the workers report (ORCA: utilization, QPS) | the worker reports ORCA metrics (`google.golang.org/grpc/orca`) |
+
+**Experiment: one slow pod.**
+- Slow down one pod's ML container by running a CPU-burning process inside it with
+  `kubectl exec` (it shares the container's 2-CPU limit), while the other pod runs normally.
+- Load: `bin/client -n 200 -c 8` through the frontend, for each policy.
+- Record p50, p95 and requests per pod (the client prints successes per worker),
+  plus the slow pod's queue depth from the dashboard.
+
+**Caveat:** `least_request` counts only *this frontend's* outstanding requests. With
+one frontend replica, that equals the worker's real load. With several frontends, each
+sees only its own share; that is where `weighted_round_robin` with server-reported
+load wins. Record this with the result.
+
+### 4.5 Failing pods leave rotation fast (7.5)
+- **Today:** when a pod's model fails, the frontend keeps routing to it until the
+  readiness probe fails (`periodSeconds: 5`, `failureThreshold: 3` by default) and the
+  endpoint removal reaches DNS. Meanwhile, every request that lands there fails or
+  retries.
+- **Server side:** the worker counts consecutive ML failures. After N failures (start
+  with 3) it sets health `""` to NOT_SERVING; a background probe (`Health` RPC to the
+  ML service every 2s) sets it back to SERVING when the model answers. This is a circuit
+  breaker that lives where the knowledge is: the worker knows its own dependency.
+  `"liveness"` is left untouched, so the pod is not restarted.
+- **Client side:** client-side health checking in the frontend: service config
+  `"healthCheckConfig": {"serviceName": ""}` plus `import _ "google.golang.org/grpc/health"`.
+  The frontend watches each worker's health stream and stops picking a NOT_SERVING
+  worker immediately, without waiting for Kubernetes.
+- **Design note:** the readiness probe reads the same `""` status, so Kubernetes also
+  takes the pod out of the Service a few seconds later. The two paths agree; the client
+  side is just faster.
+- **Fault injection:** freeze one pod's ML process with `kill -STOP` (via `kubectl
+  exec`), then resume it with `kill -CONT`. Requests to a frozen ML time out
+  (`--ml-timeout`), and so count as failures.
+
+---
+
+## 5. Milestones
+
+Each milestone has a prediction, written before the run, and a done check. New image
+tags: `inference-frontend:v0.7.x`, `inference-worker:v0.7.x`, `inference-ml:v0.7.x`,
+bumped in `k8s/overlays/local`.
+
+### 7.1 — Structured JSON logs (no new infrastructure)
+- `slog` JSON in the frontend and worker; JSON formatter in the ML service; `print()`
+  → `logger`.
+- `request_id` on every line that handles a request; `service` on every line.
+- **Done when** `kubectl logs` for all three, piped through `jq 'select(.request_id ==
+  "<id>")'`, shows one request's path in order: frontend received → worker enqueued →
+  processor picked → ML received → ML done → worker done → frontend done.
+- **Prediction:** no behaviour change. Log volume rises a little (JSON is longer).
+
+### 7.2 — Tracing with OpenTelemetry + Jaeger
+- Jaeger Deployment + Service in namespace `observability`; OTel SDK in the three
+  services; `otelgrpc` handlers; the manual spans from §4.2; `trace_id` in the 7.1 logs.
+- **Done when:**
+  - one Jaeger trace spans frontend → worker → ML, and the child spans account for the
+    client-measured latency within ~5%;
+  - a request cancelled at 3s shows `model.generate` ending at the cancel, with
+    `cancelled=true`;
+  - under load (`-n 40 -c 8` against 2 pods), `queue.wait` is visibly the largest
+    span for most requests.
+- **Prediction:** at `-c 1`, the trace is ~100% `model.generate`, with `queue.wait`
+  ≈ 0. At `-c 8` with 2 pods, each worker has ~3 waiting, so `queue.wait` ≈ 3× the
+  generation time. The trace shows what `worker_queue_wait_seconds` only shows in
+  aggregate.
+
+### 7.3 — Grafana dashboard
+- Grafana Helm release in `monitoring`; datasources and dashboard provisioned from the
+  repo; frontend scraping fixed if needed.
+- **Done when** `bin/client -n 200 -c 50` shows on the dashboard as it runs: requests/s
+  rising, queue depth rising on both pods, sheds appearing (`ResourceExhausted`), p95
+  climbing. If the load lasts long enough, the HPA adds a third pod.
+- **Prediction:** the 15s scrape interval makes the panels lag the load by up to ~15–30s.
+  Exact per-request numbers stay the client's and Jaeger's job; the dashboard is for
+  trends.
+
+### 7.4 — Load-aware routing, measured
+- `--lb-policy` on the frontend (`round_robin` | `least_request`, and optionally
+  `weighted_round_robin`); the slow-pod experiment from §4.4.
+- **Done when** the table (policy × p50, p95, requests per pod) is in `project_2.md` and
+  the default policy is chosen from it.
+- **Prediction:**
+  - with `round_robin`, the requests split ~50/50, and p95 is set by the slow pod;
+  - with `least_request`, the fast pod takes clearly more than half (60–75%), and p95
+    drops noticeably;
+  - with both pods healthy, the two policies are within noise.
+
+### 7.5 — Failing pods leave rotation fast
+- The worker circuit breaker on health `""`; client-side health checking in the
+  frontend; the freeze/resume experiment from §4.5.
+- **Done when:** after one pod's ML is frozen, the frontend stops sending it new
+  requests within a few seconds of the 3rd failure. Client requests started after that
+  point all succeed on the other pod. After `kill -CONT`, the pod is back in rotation
+  within ~5s of the model answering.
+- **Prediction:**
+  - without the change, requests keep landing on the frozen pod until readiness fails
+    (~15s plus DNS);
+  - with it, removal takes about as long as 3 ML timeouts. So `--ml-timeout` (60s)
+    dominates. Lowering it is likely the real lever, and the experiment will show
+    whether that's worth changing.
+
+---
+
+## 6. Risks and open questions
+
+| Risk | Mitigation |
+|---|---|
+| Laptop memory: Jaeger (~100–200 MB in memory) and Grafana (~100–150 MB) on top of the cluster | small resource limits; Jaeger in-memory with a span cap; scale the inference-pair to 2 during experiments |
+| Helm can't download charts on this network | curl + digest check, as for the Prometheus charts |
+| OTel Python packages want a newer `grpcio` than the ML image's 1.62 | OTLP/HTTP exporter; hand-extract the trace context if the aio instrumentor doesn't fit |
+| `otelgrpc` / OTel Go versions must suit grpc-go v1.78 | pin matching versions in `go.mod`; check with `go build` before any image build |
+| `least_request_experimental` is an experimental API | pinned grpc-go version; the flag can always fall back to `round_robin` |
+| A slow-pod CPU burner inside a container can be uneven | measure the slow pod's own generation time in Jaeger, so the slowdown is a known number |
+| The circuit breaker could flap if N is too small | N=3 consecutive failures and a recovery probe that needs a real `Health` answer |
+
+---
+
+## 7. Out of scope for Phase 7
+
+- **Deferred:** a separate router service (postponed, §2), model-aware routing, the
+  API gateway (Phase 8).
+- **Not now:** log aggregation (Loki), alerting, trace sampling strategies, multiple
+  frontend replicas, and vLLM on Kubernetes (deferred Phase 6 M4–M5).
+
+---
+
+## 8. Decision log
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-11-29 | Observability before routing | routing policies need tracing and a dashboard to be compared honestly |
+| 2026-11-29 | Routing in the frontend; router service postponed | the frontend already discovers, balances and retries; a router adds a hop for features that fit in the gRPC client config |
+| 2026-11-29 | Jaeger all-in-one, no OTel Collector | one Deployment, takes OTLP directly; a collector adds nothing at this scale |
+| 2026-11-29 | `slog` and a stdlib JSON formatter, no logging libraries | no new dependencies for something the standard libraries do |
+| 2026-11-29 | OTLP/HTTP exporter in Python | avoids a `grpcio` version conflict with the ML image |
+| 2026-11-29 | Circuit breaker in the worker's health status, read by client-side health checking | the worker knows its ML dependency; gRPC already has the client-side mechanism |

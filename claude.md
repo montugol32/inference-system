@@ -54,10 +54,12 @@ A production-quality, containerized distributed ML inference system.
 
 ## On the horizon (in order)
 
-1. **Next step is the user's choice:** Phase 7 (router service + observability),
-   or the deferred M4–M5 (vLLM on Kubernetes with a GPU on a rented VM; design
-   in `PHASE6_PLAN.md`).
-2. Router service, then API gateway.
+1. **Phase 7** (`PHASE7_PLAN.md`): 7.1 JSON logs → 7.2 tracing (OTel + Jaeger)
+   → 7.3 Grafana → 7.4 load-aware routing in the frontend → 7.5 circuit breaker
+   via worker health + client-side health checking. No GPU needed. A separate
+   router service is postponed (plan §2).
+2. Later: deferred Phase 6 M4–M5 (vLLM on Kubernetes, rented GPU VM), then the
+   API gateway (Phase 8).
 3. Generated `*.pb.go` are committed (a clean clone builds). After editing a
    `.proto`, run `make proto` and commit the result.
 4. Update `project_2.md` again at each milestone
