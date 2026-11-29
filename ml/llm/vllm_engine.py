@@ -37,7 +37,14 @@ class VLLMEngine:
         self.default_temperature = default_temperature
         self.default_top_p = default_top_p
 
-        engine_args = AsyncEngineArgs(model=model, dtype=dtype, max_num_seqs=max_num_seqs,gpu_memory_utilization=gpu_memory_utilization, max_model_len=max_model_len,disable_log=True)
+        engine_args = AsyncEngineArgs(
+            model=model,
+            dtype=dtype,                    # "float16" on a T4: it has no bfloat16
+            max_num_seqs=max_num_seqs,      # sequences the engine runs at once
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_model_len=max_model_len,
+            disable_log_stats=True,         # no periodic throughput lines in the log
+        )
         logger.info(
             f"Starting vLLM engine: {model} (dtype={dtype}, max_num_seqs={max_num_seqs}) "
             "— the first start compiles kernels"
