@@ -266,7 +266,7 @@ inference-system/
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (ml v0.5.7, worker v0.5.4, frontend v0.5.2)
+│   │   ├── kustomization.yaml      # image tags (ml v0.6.0, worker v0.5.4, frontend v0.5.2)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
 │   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
 │   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
@@ -395,6 +395,32 @@ is no dynamic batcher and no `--max-batch-size` / `--max-wait-ms` flag — see �
 - GGUF model mounted as read-only volume: `./ml/models:/models:ro`
 - One container per worker (1:1 mapping); on Kubernetes it is a native sidecar (§9.17)
 
+**Async gRPC server (image v0.6.0, Phase 6 M1):** `grpc.aio.server()` replaced
+`grpc.server(ThreadPoolExecutor(max_workers=10))`, so requests in flight are no longer
+capped at 10. That matters for vLLM, which needs 64–128 per replica. Handlers are
+`async def`. The blocking llama.cpp call runs in `asyncio.to_thread`, still behind the
+model lock, so llama.cpp behaviour is unchanged. Three things about `grpc.aio` (grpcio
+1.62), all measured:
+- **`context.is_active()` doesn't exist** in the aio context. A client cancel or an
+  expired deadline instead raises `asyncio.CancelledError` at the handler's `await`.
+- **Cancelling the `await` doesn't stop the worker thread.** So the handler creates a
+  `threading.Event`, passes `stop.is_set` to the engine as `should_stop`, and sets the
+  Event in `except CancelledError`. Only that Event crosses threads; the gRPC context
+  stays on the event loop.
+- **The thread's result is still logged after a cancel.** The work is wrapped in
+  `asyncio.shield`, so cancelling the handler doesn't cancel it, and a done-callback
+  logs `Cancelled after N tokens` once the thread stops. Without the shield that line
+  was lost.
+
+SIGTERM is handled with `loop.add_signal_handler`, which starts `server.stop(grace=10)`
+as a task, because a `signal.signal` handler can't `await`. M1 checks on kind (v0.6.0):
+- warm cancel: `Cancelled after 53 tokens`, next request `waited 0ms`;
+- `kubectl delete pod`: 1.8s (was 4.96s);
+- new pod: 0 restarts, warm-up before ready.
+
+Locally, a generation that outlives the grace period exits at the grace (10.09s), the
+same as the old threaded server. Health pings stay at ≤9ms while a generation runs.
+
 **Shutdown (image v0.5.5):** SIGTERM and SIGINT call `server.stop(grace=10)`;
 `wait_for_termination()` then returns and Python exits 0. This matters because the
 process runs as **PID 1** in its container, and Linux drops any signal PID 1 has no
@@ -420,7 +446,9 @@ generation stops and the model lock is released. Before this, `InferBatch` check
 `context.is_active()` only once, before inference; llama.cpp then ran to completion
 holding the lock, and the next request waited for output nobody would read.
 
-- `ml_service.py` passes `should_stop=lambda: not context.is_active()` into the engine.
+- `ml_service.py` passes a `should_stop` callable into the engine. Since v0.6.0 it is
+  `threading.Event().is_set`, set on cancel (see the async server above); before, it
+  was `lambda: not context.is_active()`.
   The engine takes a plain `Callable[[], bool]`, not the gRPC context, so it stays
   transport-agnostic (a vLLM backend or a test can pass anything).
 - `generate()` checks `should_stop` right after acquiring the lock (a caller that left
@@ -640,8 +668,8 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 # Versioned tags only, never :latest — new code gets a new tag.
 docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.5.7       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.5.7; do
+docker build -t inference-ml:v0.6.0       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
+for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.6.0; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -826,7 +854,7 @@ cancellable generation, Kustomize base/ + overlays/local.
 ### Next (Phase 6 — vLLM)
 ```
 Hardware decided: Colab T4 for M1–M3, rented GPU VM for M4–M5. Details: PHASE6_PLAN.md
-M1. grpc.aio ML server, llama.cpp only — pure refactor (laptop + kind)
+M1. ✅ grpc.aio ML server, llama.cpp only — pure refactor (laptop + kind), image v0.6.0
 M2. VLLMBackend on AsyncLLM + --backend flag (Colab)
 M3. Full chain in Colab; sweep --processors × max_num_seqs
 Later version (not Phase 6):
@@ -1281,7 +1309,7 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 6 M1: convert ml_service.py to grpc.aio (llama.cpp only), image v0.6.0
+1. Phase 6 M2: VLLMBackend on AsyncLLM + --backend flag, tested in Colab (T4)
    — see PHASE6_PLAN.md
 ```
 
@@ -1309,5 +1337,5 @@ abandoned generations in place.
 📋 Phase 6 — vLLM backend (planned: PHASE6_PLAN.md)
 ```
 
-Next: Phase 6 (vLLM), milestone M1 — see PHASE6_PLAN.md.
+Next: Phase 6 (vLLM), milestone M2 — see PHASE6_PLAN.md.
 The dynamic batcher was evaluated and cancelled — see §9.8.

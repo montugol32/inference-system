@@ -8,7 +8,7 @@ resources:
 # kind nodes only see images loaded with `kind load`; never :latest.
 images:
   - name: inference-ml
-    newTag: v0.5.7
+    newTag: v0.6.0
   - name: inference-worker
     newTag: v0.5.4
   - name: inference-frontend

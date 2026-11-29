@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 6 is done (as with
 `ARCHITECTURE_PHASE4.md`), so two documents never describe the same system.
 **Written:** 2026-11-28
-**Status:** 📋 Planned. The hardware decision is made (§2), and nothing is built yet.
+**Status:** 🔨 In progress. M1 ✅ (2026-11-29, image v0.6.0); M2 next.
 **Scope:** Phase 6 is **M1–M3**. M4 (vLLM on Kubernetes with a GPU) and M5 (HPA metric)
 are deferred to a later version; their notes are kept in §5 so the design work isn't lost.
 
@@ -161,7 +161,7 @@ M4; M2 and M3 run with pip in Colab, so Phase 6 doesn't build it.
 
 Each milestone has a prediction, written before the run, and a done check.
 
-### M1 — `grpc.aio` server, llama.cpp only (laptop + kind; no GPU)
+### M1 — `grpc.aio` server, llama.cpp only (laptop + kind; no GPU) — ✅ DONE 2026-11-29
 - Convert `ml_service.py` to `grpc.aio`. `InferBatch` and `Health` become `async def`.
 - Wrap the blocking llama.cpp call in `asyncio.to_thread`, keeping the lock and `should_stop`.
 - Move the SIGTERM handler to the asyncio loop (`loop.add_signal_handler`).
@@ -173,6 +173,20 @@ Each milestone has a prediction, written before the run, and a done check.
   3. Pod start shows 0 restarts, and readiness waits for warm-up.
 - **Prediction:** no measurable change in latency or behaviour. M1 is a pure refactor;
   any difference is a bug.
+- **Result (v0.6.0 on kind):**
+  1. Warm cancel: `caller gone` at exactly 3.0s, `Cancelled after 53 tokens` 35ms
+     later, next request `waited 0ms`. A cold-model run gave `0 tokens in 7598ms` and a
+     4594ms wait: the known gap where prompt processing can't be interrupted, not a
+     regression.
+  2. `kubectl delete pod`: 1.8s (Phase 5: 4.96s).
+  3. 0 restarts, and readiness after warm-up.
+- **What we learned (`project_2.md` §4.4):**
+  - `grpc.aio` has no `context.is_active()`; a cancel arrives as `CancelledError` at
+    the `await`.
+  - Cancelling the `await` doesn't stop the `to_thread` worker, so a `threading.Event`
+    does that.
+  - `asyncio.shield` keeps the work alive long enough to log how far it got.
+  - These carry over to M2: vLLM's async generator gets the same `CancelledError`.
 
 ### M2 — `VLLMBackend` and `--backend` (Colab T4)
 - Add the backend interface; `LlamaCppBackend` wraps the M1 code, `VLLMBackend` uses `AsyncLLM`.
