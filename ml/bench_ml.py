@@ -36,9 +36,9 @@ async def one(stub, batch_id, max_tokens):
     return time.time() - start, resp.result[0].token_generated, resp.result[0].error
 
 
-async def level(stub, n, max_tokens):
+async def level(stub, n, max_tokens, run):
     start = time.time()
-    rs = await asyncio.gather(*(one(stub, f"bench-c{n}-{i}", max_tokens) for i in range(n)))
+    rs = await asyncio.gather(*(one(stub, f"bench-r{run}-c{n}-{i}", max_tokens) for i in range(n)))
     wall = time.time() - start
     lat = sorted(r[0] for r in rs)
     tokens = sum(r[1] for r in rs)
@@ -79,8 +79,8 @@ async def main():
         if a.cancel_test:
             await cancel_test(stub, max(a.max_tokens, 512))
         else:
-            for n in (int(x) for x in a.levels.split(",")):
-                await level(stub, n, a.max_tokens)
+            for run, n in enumerate(int(x) for x in a.levels.split(",")):
+                await level(stub, n, a.max_tokens, run)
 
 
 if __name__ == "__main__":

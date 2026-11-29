@@ -21,6 +21,20 @@ except ImportError as e:
 
 logger = logging.getLogger(__name__)
 
+# Batch sizes the warm-up runs before the service listens. On a T4, vLLM's attention
+# and top-p kernels are Triton kernels that compile on first use for each new
+# shape class (measured in M2: ~4s to first token at batch 8). Triton specializes on
+# properties such as "is 1" and "divisible by 16", so the list mixes odd sizes and
+# multiples of 16.
+DEFAULT_WARMUP_SIZES = (1, 2, 3, 7, 8, 16, 31, 32, 64)
+
+_WARMUP_PROMPT = "Write the numbers from 1 to 1000 in words, one per line: one, two, three,"
+
+
+def _warmup_prompt(i: int) -> str:
+    # Vary the prompt length too: prefill shapes depend on the token count.
+    return _WARMUP_PROMPT + " four, five," * (i % 4)
+
 class VLLMEngine:
     def __init__(
         self,
@@ -36,6 +50,7 @@ class VLLMEngine:
         self.default_max_tokens = default_max_tokens
         self.default_temperature = default_temperature
         self.default_top_p = default_top_p
+        self.max_num_seqs = max_num_seqs
 
         engine_args = AsyncEngineArgs(
             model=model,
@@ -115,6 +130,32 @@ class VLLMEngine:
             error=None,
             ttft_ms=ttft_ms,
         )
+
+
+    async def warmup(self, sizes, max_tokens: int = 16):
+        """Run concurrent batches of each size so Triton compiles its kernel variants
+        now, while the service isn't listening, not during a user's request."""
+        sizes = sorted({s for s in sizes if 0 < s <= self.max_num_seqs})
+        if not sizes:
+            logger.info("[vllm] warm-up skipped")
+            return
+        total = time.time()
+        for n in sizes:
+            start = time.time()
+            # Same sampling settings the worker sends (temperature 0.7, top-p 0.9):
+            # top-p has its own kernels, so warming up without it would miss them.
+            results = await asyncio.gather(*(
+                self.generate(_warmup_prompt(i), max_tokens,
+                              self.default_temperature, self.default_top_p,
+                              f"warmup-{n}-{i}")
+                for i in range(n)
+            ))
+            errors = sum(1 for r in results if r.error)
+            logger.info(
+                f"[vllm] warm-up: {n:>3} concurrent in {int((time.time() - start) * 1000)}ms"
+                + (f", {errors} errors" if errors else "")
+            )
+        logger.info(f"[vllm] warm-up done in {time.time() - total:.0f}s")
 
     async def generate_batch(
         self,

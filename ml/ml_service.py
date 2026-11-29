@@ -46,6 +46,7 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 max_model_len=args.max_model_len,
             )
+            self.warmup_sizes = [int(s) for s in args.vllm_warmup_sizes.split(",") if s.strip()]
         else:
             logger.info(f"Thread: {args.threads}")
             logger.info(f" GPU layers: {args.gpu_layer}")
@@ -168,6 +169,10 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             logger.info("Shutting down vLLM engine")
             self.vllm.shutdown()
 
+    async def warmup(self):
+        if self.vllm is not None:
+            await self.vllm.warmup(self.warmup_sizes)
+
 
 async def serve(args):
     # No thread pool: grpc.aio runs handlers as asyncio tasks, so concurrency is
@@ -175,6 +180,11 @@ async def serve(args):
     server = grpc.aio.server()
 
     servicer = MLService(args)
+
+    # Before listening: in Kubernetes the worker's startup wait and the probes keep
+    # the pod unready until this returns, so no request ever waits on a compile.
+    await servicer.warmup()
+
     ml_service_pb2_grpc.add_MLServiceServicer_to_server(servicer, server)
 
     server.add_insecure_port(f'[::]:{args.port}')
@@ -221,6 +231,8 @@ if __name__ == '__main__':
     parser.add_argument('--gpu-memory-utilization', type=float, default=0.9,
                         help='vllm: fraction of GPU memory for weights + KV cache')
     parser.add_argument('--max-model-len', type=int, default=2048, help='vllm: context length')
+    parser.add_argument('--vllm-warmup-sizes', default='1,2,3,7,8,16,31,32,64',
+                        help='vllm: concurrent batch sizes to run before listening; "" disables')
 
     args = parser.parse_args()
 
