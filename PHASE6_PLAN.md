@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 6 is done (as with
 `ARCHITECTURE_PHASE4.md`), so two documents never describe the same system.
 **Written:** 2026-11-28
-**Status:** 🔨 In progress. M1 ✅ (2026-11-29, image v0.6.0); M2 next.
+**Status:** 🔨 In progress. M1 ✅ (2026-11-29, image v0.6.0); M2 ✅ (2026-11-29, Colab T4); M3 next.
 **Scope:** Phase 6 is **M1–M3**. M4 (vLLM on Kubernetes with a GPU) and M5 (HPA metric)
 are deferred to a later version; their notes are kept in §5 so the design work isn't lost.
 
@@ -188,7 +188,7 @@ Each milestone has a prediction, written before the run, and a done check.
   - `asyncio.shield` keeps the work alive long enough to log how far it got.
   - These carry over to M2: vLLM's async generator gets the same `CancelledError`.
 
-### M2 — `VLLMBackend` and `--backend` (Colab T4)
+### M2 — `VLLMBackend` and `--backend` (Colab T4) — ✅ DONE 2026-11-29
 - Add the backend interface; `LlamaCppBackend` wraps the M1 code, `VLLMBackend` uses `AsyncLLM`.
 - Add the flags from §4.3 and make `Health.backend` real.
 - Colab setup: clone the repo (push `main` first), `pip install vllm==0.34.0`, run
@@ -201,8 +201,52 @@ Each milestone has a prediction, written before the run, and a done check.
   - SIGTERM exits cleanly within the grace period, and `nvidia-smi` shows the GPU freed.
 - **Prediction:** a little below the offline table, because requests arrive over the
   network a few ms apart and not in one call.
+- **Built:** `ml/llm/vllm_engine.py` (`VLLMEngine` on `AsyncLLM`) and `--backend
+  llama_cpp|vllm`. The llama.cpp path was moved into `_generate_llama()` unchanged.
+  `ml/bench_ml.py` sends N concurrent `InferBatch` calls straight to the ML service.
+  Not an interface class, as first planned: two engines with an `if` in `InferBatch`
+  were enough. Revisit if a third backend appears.
+- **Result (vLLM 0.34.0, T4, TinyLlama fp16, `--max-num-seqs 64`, 128 tokens):**
+
+  | In flight | Total tok/s | vs offline (§3) | Latency |
+  |---|---|---|---|
+  | 1 | 103 | 100% | 1.25s |
+  | 8 | 91 ⚠️ | 13% | 8.84s (see below) |
+  | 32 | 1798 | 87% | 2.21s |
+  | 64 | **3145** | **90%** | 2.56s |
+
+  The rest of the checks:
+  - engine ready in 107s, and `Health.backend = vllm`;
+  - cancelling 1 of 8 aborted it in vLLM, and the other 7 completed with 0 errors;
+  - SIGTERM gave `ML service stopped` and **GPU memory 0 MiB**.
+
+  One replica now does 3145 tok/s, against **19 tok/s** for llama.cpp on the laptop.
+  The gRPC + async layer costs ~10% compared with offline `LLM.generate`.
+- **Open issue → first M3 item: Triton JIT stalls on the T4.** 8 requests at once
+  waited **~4.1s for the first token** (32 at once: 85ms). vLLM logged *"Triton kernel
+  JIT compilation during inference"* for four kernels in that window:
+  `kernel_unified_attention`, plus the top-p sampler's `_topp_sb_stats`, `_topp_sb_step`
+  and `_topp_sb_mask`. Why the T4: it can't run FlashAttention (compute capability
+  7.5), so vLLM uses a Triton attention kernel, and Triton compiles a version per new
+  input shape class. A **second** batch of 8 in the same process also stalled 3.5s
+  before its first token, with no new warnings. The guess is that the monitor warns
+  once per kernel name while new shape variants keep compiling; unverified. This is
+  why the cancelled request logged `0 tokens in 499ms`: the cancel landed inside the
+  stall.
 
 ### M3 — Full chain in Colab (T4)
+- **First: remove the Triton JIT stalls found in M2.**
+  - Add a vLLM warm-up inside the ML service, before it starts listening: concurrent
+    batches of several sizes (1, 2, 3, 7, 8, 16, 31, 32, 64), with the production
+    sampling settings (temperature 0.7, top-p 0.9).
+  - That way the compilation happens while the pod isn't ready yet, not on a user's
+    request.
+  - Before the change, run `bench_ml.py --levels 8,8,32,8,1,8,16` against a fresh
+    server to reproduce the stalls and see whether they repeat.
+  - **Done when** the same sweep after warm-up shows a first token in < 200ms at every
+    level, with no `jit_monitor` warnings in `ml.log`.
+  - **Later, for Kubernetes:** a persistent `TRITON_CACHE_DIR` volume would let
+    restarted pods skip the compilation.
 - Build the Go binaries static (`CGO_ENABLED=0 go build`) on the laptop, upload them,
   and run ML, worker and frontend as background processes in the notebook.
 - Sweep `--processors` × `--max-num-seqs` ∈ {1, 16, 64, 128}, with
@@ -249,6 +293,7 @@ Not part of Phase 6. Kept here so the design isn't lost.
 |---|---|
 | vLLM APIs change between releases (`AsyncLLM` import path, generate signature) | pin `vllm==0.34.0`; check the API in Colab before writing M2 |
 | T4 quirks: fp16 only, possibly the older engine path, missing kernels | `dtype=float16`; record the engine path from the startup log; use an L4 if one appears |
+| T4 uses Triton attention, which compiles on the fly per shape class: stalls of 3.5–4s at batch 8 (measured, M2) | warm-up over many batch sizes before listening (M3); persistent Triton cache later |
 | Colab VMs are temporary (each session reinstalls ~5 min and re-downloads 2.2GB) | pin versions; optionally set `HF_HOME` to a Drive folder |
 | Colab's `grpcio` is newer than the stubs (generated with 1.62) | regenerate the stubs in Colab if the import fails; the proto doesn't change |
 | Cancellation through `grpc.aio` + `AsyncLLM` may not abort the engine request | verify in M2; fall back to `engine.abort(request_id)` |

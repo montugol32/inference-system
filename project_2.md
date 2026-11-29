@@ -421,6 +421,25 @@ as a task, because a `signal.signal` handler can't `await`. M1 checks on kind (v
 Locally, a generation that outlives the grace period exits at the grace (10.09s), the
 same as the old threaded server. Health pings stay at ≤9ms while a generation runs.
 
+**vLLM backend (Phase 6 M2):** `--backend vllm` runs `ml/llm/vllm_engine.py`
+(`VLLMEngine` on vLLM's `AsyncLLM`). There is no lock: every request goes straight to the
+engine, which batches all in-flight requests together. `--backend` defaults to
+`llama_cpp`, and vLLM is imported only for `vllm`, so the CPU image and the Kubernetes
+deployment are unchanged.
+
+How the vLLM path differs from llama.cpp:
+- **Cancellation:** a client cancel raises `CancelledError` inside the engine's
+  generator. The request is also aborted explicitly, so it can't hold a batch slot.
+- **Request ids:** each submission gets a random suffix, because vLLM rejects a
+  duplicate in-flight id and a frontend retry can reuse ours.
+- **Logging:** the log reports `first token after Xms` instead of `waited Xms for model
+  lock`.
+
+Measured on a Colab T4 with `bench_ml.py`: **3145 tok/s at 64 in flight**, 90% of
+offline `LLM.generate`, against 19 tok/s for llama.cpp on the laptop. Known issue: on
+a T4, Triton compiles kernels during live requests, so 8 requests at once waited ~4s
+for the first token. Details and the fix plan are in `PHASE6_PLAN.md` (M2 result, M3).
+
 **Shutdown (image v0.5.5):** SIGTERM and SIGINT call `server.stop(grace=10)`;
 `wait_for_termination()` then returns and Python exits 0. This matters because the
 process runs as **PID 1** in its container, and Linux drops any signal PID 1 has no
@@ -855,7 +874,7 @@ cancellable generation, Kustomize base/ + overlays/local.
 ```
 Hardware decided: Colab T4 for M1–M3, rented GPU VM for M4–M5. Details: PHASE6_PLAN.md
 M1. ✅ grpc.aio ML server, llama.cpp only — pure refactor (laptop + kind), image v0.6.0
-M2. VLLMBackend on AsyncLLM + --backend flag (Colab)
+M2. ✅ VLLMBackend on AsyncLLM + --backend flag (Colab T4): 3145 tok/s at 64 in flight
 M3. Full chain in Colab; sweep --processors × max_num_seqs
 Later version (not Phase 6):
 M4. vLLM on Kubernetes with a GPU: overlays/gpu (rented VM)
@@ -1309,7 +1328,8 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 6 M2: VLLMBackend on AsyncLLM + --backend flag, tested in Colab (T4)
+1. Phase 6 M3: first remove the T4 Triton JIT stalls (warm-up over batch sizes),
+   then the full chain in Colab and the --processors × --max-num-seqs sweep
    — see PHASE6_PLAN.md
 ```
 
@@ -1337,5 +1357,5 @@ abandoned generations in place.
 📋 Phase 6 — vLLM backend (planned: PHASE6_PLAN.md)
 ```
 
-Next: Phase 6 (vLLM), milestone M2 — see PHASE6_PLAN.md.
+Next: Phase 6 (vLLM), milestone M3 — see PHASE6_PLAN.md.
 The dynamic batcher was evaluated and cancelled — see §9.8.
