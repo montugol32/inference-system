@@ -4,7 +4,9 @@
 lands, and turn this file into a stub when Phase 6 is done (as with
 `ARCHITECTURE_PHASE4.md`), so two documents never describe the same system.
 **Written:** 2026-11-28
-**Status:** 🔨 In progress. M1 ✅ (2026-11-29, image v0.6.0); M2 ✅ (2026-11-29, Colab T4); M3 in progress (step 1 ✅ warm-up).
+**Status:** ✅ Phase 6 (M1–M3) complete, 2026-11-29. Defaults chosen: `--processors 64`,
+`--max-num-seqs 64`. This file stays as the design doc for the deferred M4–M5;
+the results are folded into `project_2.md` (§7, §9.9, §9.23).
 **Scope:** Phase 6 is **M1–M3**. M4 (vLLM on Kubernetes with a GPU) and M5 (HPA metric)
 are deferred to a later version; their notes are kept in §5 so the design work isn't lost.
 
@@ -281,12 +283,45 @@ Each milestone has a prediction, written before the run, and a done check.
       handler before the engine starts.
 - Build the Go binaries static (`CGO_ENABLED=0 go build`) on the laptop, upload them,
   and run ML, worker and frontend as background processes in the notebook.
+  (Done instead: Colab clones the repo, generates the Go stubs with protoc 3.12.4 +
+  protoc-gen-go v1.36.11 + protoc-gen-go-grpc v1.6.0, since `*.pb.go` are gitignored,
+  and builds there. The frontend used port 8081, because 8080 is taken on Colab's VM.)
 - Sweep `--processors` × `--max-num-seqs` ∈ {1, 16, 64, 128}, with
   `bin/client -n 512 -c <processors>` through the frontend.
 - Record total tok/s, p50 and p99 latency, and `worker_queue_depth`.
 - **Done when** the table is in `project_2.md` and the defaults are chosen from it.
 - **Prediction:** `--processors 1` ≈ 100 tok/s (the batch-1 ceiling); 64 → ~2500–3500
   tok/s; 128 → more throughput for clearly higher p99.
+- **✅ Result, step 2 (2026-11-29, T4, full chain: client → frontend → worker → vLLM).**
+  The client kept 2×P requests in flight, so the worker queue stayed full and each row
+  measures capacity. 128 tokens per request; all 2,976 requests `OK`.
+
+| P (`--processors`) | S (`--max-num-seqs`) | tok/s | p50 | p95 |
+|---|---|---|---|---|
+| 1 | 64 | 103 | 2.44s | 2.50s |
+| 16 | 64 | 1172 | 3.27s | 3.37s |
+| 16 | 16 | 1167 | 3.31s | 3.43s |
+| **64** | **64** | **2865** | **5.03s** | **5.63s** |
+| 64 | 128 | 2868 | 5.01s | 5.51s |
+| 128 | 64 | 2931 | 10.19s | 10.97s |
+| 64 | 16 | 1166 | 12.68s | 13.63s |
+| 128 | 128 | 3881 | 7.77s | 8.32s |
+
+  - **P ≤ S, and in practice P = S.** P > S adds no throughput: 128/64 gave 2931 and
+    64/64 2865; 64/16 gave 1166 and 16/16 1167. Instead, the extra requests wait inside
+    vLLM and p50 doubles or quadruples. That is §9.9's invisible queue, moved from the
+    llama.cpp lock into vLLM's scheduler.
+  - **The worker's metrics can't see that queue.** `worker_processors_busy` read P (128
+    or 64) in the overloaded rows too, and queue depth looked normal.
+  - **128/128 reached 3881 tok/s,** 75% of the offline 5169; the prediction was
+    4000–4700. Unmeasured guess: continuous arrival makes vLLM interleave new prefills
+    with running decodes, which the offline single wave never did. `bench_ml.py
+    --levels 128` would separate vLLM from the frontend/worker hop.
+  - **Defaults chosen: P = S = 64** (§9.23 in `project_2.md`): 2865 tok/s with ~2.5s
+    per batch. 128/128 gives +35% throughput for +55% p50; it stays available as a
+    flag setting for batch-style workloads.
+  - **vs llama.cpp:** 2865 tok/s per replica against ~20 tok/s on the laptop, **~143×**
+    (target ≥ 100×).
 
 ### Deferred to a later version: M4 and M5
 
@@ -316,6 +351,9 @@ Not part of Phase 6. Kept here so the design isn't lost.
 - **Candidate metric:** utilization = `worker_processors_busy` / `--processors`
   (`worker_processors_busy` already exists). Target ~0.7. Add the denominator as a
   `worker_processors` gauge.
+- **Caveat measured in M3:** busy/P read 100% both at 64/64 (healthy) and at 128/64
+  (overloaded, with requests hidden in vLLM's queue). It is only meaningful when
+  P ≤ S is enforced. A better signal may be vLLM's own running/waiting request counts.
 - **Done when** a load step makes the HPA scale up before p99 crosses an agreed limit.
   Record the decision as a §9 entry.
 

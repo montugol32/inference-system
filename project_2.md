@@ -847,14 +847,20 @@ vLLM is not (§8). Run instructions in §6.5.
 | Cancellable generation | ✅ Done | image v0.5.6/v0.5.7; next request's lock wait 30966ms → 0ms (§4.4) |
 | Unbuffered ML stdout | ✅ Done | `PYTHONUNBUFFERED=1`; `print()` lines appear live in `kubectl logs` |
 
-### 📋 Phase 6: vLLM Backend
-Add `BackendType.VLLM` beside `LLAMA_CPP` in `inference_engine.py` — the enum already
-provides the seam. Brings real continuous batching (§9.8). Changes the
-`--processors = 1` rule to `--processors ≤ max_num_seqs` (§9.9). **Hardware decided
-2026-11-28:** Google Colab (T4) for development and measurement, a rented GPU VM only
-for the Kubernetes part. Phase 6 = milestones M1–M3; M4–M5 (Kubernetes on a GPU,
-HPA metric) are a later version. Full plan and first measurements:
-[`PHASE6_PLAN.md`](PHASE6_PLAN.md).
+### ✅ Phase 6: vLLM Backend — COMPLETE (M1–M3, 2026-11-29)
+
+Developed and measured on Google Colab (T4). Plan, every measurement, and the design for
+the deferred M4–M5: [`PHASE6_PLAN.md`](PHASE6_PLAN.md).
+
+| Milestone | Result |
+|---|---|
+| M1 `grpc.aio` ML server (llama.cpp only) | pure refactor, image v0.6.0; the Phase 5 checks unchanged (§4.4) |
+| M2 `--backend vllm` on `AsyncLLM` | 3145 tok/s at 64 in flight, straight to the ML service; cancel aborts; SIGTERM frees the GPU |
+| M3 step 1: vLLM warm-up | first token ≤107ms at every batch size (was 5957ms on the first batch of 8); 0 JIT warnings |
+| M3 step 2: full chain + sweep | **2865 tok/s per replica at P = S = 64**, ~143× llama.cpp; P ≤ S confirmed (§9.9) |
+
+Defaults: worker `--processors 64`, ML `--max-num-seqs 64` (§9.23). The Kubernetes
+deployment still runs llama.cpp on kind; vLLM on Kubernetes is M4, in a later version.
 
 ### 📋 Phase 7: Routing Layer + Observability
 Router service (`cmd/router`) — model-aware selection, health checking, circuit
@@ -874,15 +880,18 @@ native-sidecar startup ordering, warm-up-gated readiness, liveness, discovery of
 scaled-up pods (MaxConnectionAge), autoscaling on queue depth, clean ML shutdown,
 cancellable generation, Kustomize base/ + overlays/local.
 
-### Next (Phase 6 — vLLM)
+### Done (Phase 6 — vLLM, M1–M3)
 ```
-Hardware decided: Colab T4 for M1–M3, rented GPU VM for M4–M5. Details: PHASE6_PLAN.md
-M1. ✅ grpc.aio ML server, llama.cpp only — pure refactor (laptop + kind), image v0.6.0
+M1. ✅ grpc.aio ML server, llama.cpp only — pure refactor, image v0.6.0
 M2. ✅ VLLMBackend on AsyncLLM + --backend flag (Colab T4): 3145 tok/s at 64 in flight
-M3. Full chain in Colab; sweep --processors × max_num_seqs (step 1 ✅: vLLM warm-up)
-Later version (not Phase 6):
-M4. vLLM on Kubernetes with a GPU: overlays/gpu (rented VM)
-M5. HPA metric for a batching backend (processor utilization)
+M3. ✅ warm-up (no JIT stalls) + full-chain sweep: 2865 tok/s at P = S = 64
+```
+
+### Later version (deferred from Phase 6; design in PHASE6_PLAN.md)
+```
+M4. vLLM on Kubernetes with a GPU: overlays/gpu (rented VM), startupProbe for a
+    ~140s cold start, cache volumes for TRITON_CACHE_DIR and ~/.cache/vllm
+M5. HPA metric for a batching backend (busy/P works only while P <= S)
 ```
 
 ### Longer-term
@@ -954,7 +963,7 @@ model lock. vLLM inverts it — continuous batching only pays off with many requ
 in flight per replica. `--processors` must stay a per-backend knob and must not be
 hardcoded to 1 in the Kubernetes manifests.
 
-### 9.9 `--processors` Must Equal Real ML Concurrency (currently 1)
+### 9.9 `--processors` Must Equal Real ML Concurrency (1 for llama.cpp, = `--max-num-seqs` for vLLM)
 
 The Python ML service holds a single `llama.cpp` model instance behind a lock — one
 inference at a time per pod. Running more processor goroutines than that adds no
@@ -970,6 +979,16 @@ end-to-end latency balloons to tens of seconds, and requests burn through
 parallel without also changing the ML-side concurrency model. **This inverts under
 vLLM** — continuous batching only pays off with many requests in flight per replica,
 so keep this a per-backend knob and never hardcode `1` in the k8s manifests.
+
+**Measured under vLLM (Phase 6 M3, T4):** the rule becomes `--processors` (P) ≤
+`--max-num-seqs` (S), and in practice P = S. With P > S, the invisible queue moves into
+vLLM's scheduler:
+- 128/64 gave the same throughput as 64/64 (2931 vs 2865 tok/s) at twice the p50
+  (10.2s vs 5.0s);
+- 64/16 gave the same as 16/16 (1166 vs 1167) at four times the p50.
+
+The worker's metrics hid it: `worker_processors_busy` read P in those rows, as if every
+processor were working. Full table in §9.23.
 
 ### 9.10 Queue Depth Is Read, Not Tracked
 
@@ -1292,6 +1311,31 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 `apply -k`. On a fresh cluster it exists before prometheus-adapter is installed; it shows
 `TARGETS <unknown>` and holds `minReplicas` until the metric appears, which is harmless.
 
+### 9.23 vLLM Defaults: `--processors 64`, `--max-num-seqs 64`
+
+**Decided 2026-11-29** from the Phase 6 M3 sweep: full chain on a Colab T4, TinyLlama
+1.1B fp16, 128 tokens per request, the client keeping 2×P requests in flight.
+
+| P (`--processors`) | S (`--max-num-seqs`) | tok/s | p50 | p95 |
+|---|---|---|---|---|
+| 1 | 64 | 103 | 2.44s | 2.50s |
+| 16 | 64 | 1172 | 3.27s | 3.37s |
+| 16 | 16 | 1167 | 3.31s | 3.43s |
+| **64** | **64** | **2865** | **5.03s** | **5.63s** |
+| 64 | 128 | 2868 | 5.01s | 5.51s |
+| 128 | 64 | 2931 | 10.19s | 10.97s |
+| 64 | 16 | 1166 | 12.68s | 13.63s |
+| 128 | 128 | 3881 | 7.77s | 8.32s |
+
+**Why 64/64 and not 128/128:** 128/128 gives +35% throughput (3881 vs 2865 tok/s) for
++55% p50 (7.8s vs 5.0s); one batch takes ~3.9s instead of ~2.5s. These responses are
+waited on by people, so latency per request matters more than squeezing one replica.
+More throughput comes from more replicas, which scale linearly. 128/128 stays available
+by flag for batch-style workloads.
+
+**Caveats:** measured on a T4 with one small model. A different GPU or model moves the
+knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1319,9 +1363,15 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 - Clean shutdown of every container: a pod is removed in ~5s, not ~97s
 - An abandoned generation stops within a token and releases the model lock
 - Manifests as a Kustomize base plus a kind overlay; one `kubectl apply -k`
+- Async gRPC ML server (`grpc.aio`), no 10-request cap
+- vLLM backend (`--backend vllm`) with continuous batching, warm-up and cancellation:
+  2865 tok/s per T4 replica through the full chain, ~143× llama.cpp (Colab-verified)
 
 ### 10.2 What Is Not Yet Built
-- vLLM backend / GPU execution (Phase 6 — planned, `PHASE6_PLAN.md`)
+- vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
+- A clean clone can't build the Go binaries: `*.pb.go` are gitignored, so `make proto`
+  (protoc + Go plugins) must run first. Fix: commit the generated files, or make `build`
+  depend on `proto`
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
 - Grafana dashboards, tracing, structured JSON logging
@@ -1332,21 +1382,23 @@ trivially empty, changing one tag in the overlay made it show exactly that image
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 6 M3 step 2: full chain in Colab (client → frontend → worker → vLLM) and
-   the --processors × --max-num-seqs sweep
-   — see PHASE6_PLAN.md
+Phase 6 (M1–M3) is complete. Choose the next step:
+1. Phase 7: router service + observability (Grafana, tracing, structured logs)
+2. M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
+3. Small: make a clean clone buildable (commit *.pb.go, or build depends on proto)
 ```
 
 ---
 
 ## Summary
 
-As of 2026-11-28, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-11-29, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
 backpressure, Prometheus metrics, graceful shutdown of every container, gRPC load
 balancing across pods, ordered pod startup and shutdown, warm-up-gated readiness,
 automatic discovery of scaled-up pods, autoscaling on queue depth, and cancellation of
-abandoned generations in place.
+abandoned generations in place. A vLLM backend with continuous batching serves
+2865 tok/s per T4 replica through the full chain (Colab-verified).
 
 **Milestone log:**
 ```
@@ -1358,8 +1410,9 @@ abandoned generations in place.
 ✅ Phase 5 — Kubernetes (cluster, Pod, Deployment, service discovery, sidecar
              ordering, probes, scale-up discovery, autoscaling, clean shutdown,
              cancellable generation, Kustomize base/overlays)
-📋 Phase 6 — vLLM backend (planned: PHASE6_PLAN.md)
+✅ Phase 6 — vLLM backend (grpc.aio server, AsyncLLM backend, warm-up, P = S = 64;
+             2865 tok/s per T4 replica; M4–M5 deferred)
 ```
 
-Next: Phase 6 (vLLM), milestone M3 — see PHASE6_PLAN.md.
+Next: choose between Phase 7 (router + observability) and M4–M5 (vLLM on Kubernetes).
 The dynamic batcher was evaluated and cancelled — see §9.8.

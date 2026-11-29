@@ -41,18 +41,26 @@ A production-quality, containerized distributed ML inference system.
   cancellable generation are all verified. Manifests are Kustomize:
   `k8s/base/` + `k8s/overlays/local/`; deploy with `kubectl apply -k
   k8s/overlays/local` (bump image tags in the overlay's `images:`).
+- **Phase 6 (vLLM, M1–M3) is COMPLETE** (2026-11-29, Colab T4). `ml_service.py`
+  is a `grpc.aio` server; `--backend vllm` runs `ml/llm/vllm_engine.py` on vLLM's
+  `AsyncLLM`, with a warm-up over batch sizes before listening
+  (`--vllm-warmup-sizes`). Chosen defaults: worker `--processors 64`, ML
+  `--max-num-seqs 64` → 2865 tok/s per T4 replica through the full chain. vLLM
+  is Colab-only so far; kind still runs llama.cpp. `ml/bench_ml.py` benchmarks
+  the ML service directly.
 - `project_2.md` is at v0.5.7 and reflects actual (not planned) state.
-  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.22.
+  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.23.
+  `PHASE6_PLAN.md` holds the Phase 6 measurements and the deferred M4–M5 design.
 
 ## On the horizon (in order)
 
-1. **vLLM backend** (Phase 6 = milestones M1–M3 in `PHASE6_PLAN.md`; M4–M5,
-   Kubernetes on a GPU and the HPA metric, are a later version).
-   No GPU on this machine: develop and measure on Google Colab (T4, L4 was
-   unavailable; always `dtype=float16`). A rented GPU VM is only needed for
-   the later M4–M5. Disconnect the Colab runtime after each session.
+1. **Next step is the user's choice:** Phase 7 (router service + observability),
+   or the deferred M4–M5 (vLLM on Kubernetes with a GPU on a rented VM; design
+   in `PHASE6_PLAN.md`).
 2. Router service, then API gateway.
-3. Update `project_2.md` again at each milestone
+3. Small: a clean clone can't build Go (`*.pb.go` gitignored); commit them, or
+   make `build` depend on `proto`.
+4. Update `project_2.md` again at each milestone
 
 ## Working agreements
 
@@ -73,10 +81,10 @@ A production-quality, containerized distributed ML inference system.
 - **No dynamic batcher, on purpose.** Don't propose one. `generate_batch()`
   loops prompts behind a single model lock, so Go-side batching adds latency
   and zero throughput. Batching comes back via vLLM. See `project_2.md` §9.8.
-- **`--processors` must equal real ML concurrency (1 today).** Raising it just
-  moves the queue inside Python where it has no limit, no fast-fail and no
-  metric. This rule INVERTS under vLLM — keep it a per-backend knob and never
-  hardcode 1 in k8s manifests. See §9.9.
+- **`--processors` must equal real ML concurrency:** 1 for llama.cpp,
+  `--max-num-seqs` for vLLM (measured: P > S adds no throughput and hides the
+  queue inside vLLM, where `worker_processors_busy` can't see it). Keep it a
+  per-backend knob and never hardcode 1 in k8s manifests. See §9.9, §9.23.
 - **gRPC + Kubernetes (implemented, §9.14–9.15):** the frontend takes one
   `--target` (`dns:///inference-pair:50051` in k8s, `dns:///workers:50051` in
   Compose via a shared network alias) and uses `round_robin`. `--workers` no

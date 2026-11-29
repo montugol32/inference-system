@@ -277,15 +277,18 @@ bin/            Built binaries (gitignored)
 frontend shed-retry across workers, Prometheus metrics on all Go services, graceful shutdown with
 queue drain, local Kubernetes deployment with gRPC load balancing across pods, ordered pod startup,
 warm-up-gated readiness probes, autoscaling on queue depth, clean shutdown of every container
-(a pod is removed in ~5s), and cancellation of generations whose caller gave up.
+(a pod is removed in ~5s), and cancellation of generations whose caller gave up. A vLLM backend
+(`--backend vllm`) with continuous batching serves 2865 tok/s per T4 replica through the full chain;
+it is verified on Google Colab, while the kind deployment still runs llama.cpp.
 
 **Not yet built:** router service
 (model-aware routing, circuit breakers), API gateway (auth, rate limiting, TLS), streaming
 responses, multi-modal support
 beyond LLM.
 
-**Deliberately not built:** a Go-side dynamic batcher. The ML engine runs one prompt at a time, so
-batching in Go would add latency without adding throughput; see §9.8 of [project_2.md](project_2.md).
+**Deliberately not built:** a Go-side dynamic batcher. Batching belongs in the engine: llama.cpp
+runs one prompt at a time, and vLLM batches continuously on its own; see §9.8 of
+[project_2.md](project_2.md).
 
 See [project.md](project.md) for the target architecture and [project_2.md](project_2.md) for the
 detailed current-state writeup.
