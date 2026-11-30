@@ -4,7 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/montugol32/inference-system/internal/logging"
 	"github.com/montugol32/inference-system/internal/metrics"
 	"github.com/montugol32/inference-system/internal/queue"
 	pb "github.com/montugol32/inference-system/proto/inference"
@@ -69,13 +70,13 @@ var (
 )
 
 func connectToMLservice(addr string) mlpb.MLServiceClient {
-	log.Printf("[starup] Connecting to python ML service at %s ...", addr)
+	slog.Info("connecting to ML service", "ml_addr", addr)
 
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	if err != nil {
-		log.Fatalf("[startup] Failed to create gRPC connection to ML service :%v ", err)
+		logging.Fatal("failed to create gRPC connection to ML service", "ml_addr", addr, "error", err)
 	}
 
 	client := mlpb.NewMLServiceClient(conn)
@@ -84,41 +85,40 @@ func connectToMLservice(addr string) mlpb.MLServiceClient {
 	const retryDelay = 2 * time.Second
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		log.Printf("[startup] Health check attempt %d/%d ...", attempt, maxRetries)
-
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
 		resp, err := client.Health(ctx, &mlpb.HealthRequest{})
 		cancel()
 
 		if err != nil {
-			log.Printf("[startup] health check failed (attempt:%d):%v", attempt, err)
+			slog.Warn("ML health check failed", "attempt", attempt, "max_attempts", maxRetries, "error", err)
 		} else {
-			log.Printf("[startup] ML service responded: status=%s, model_loaded=%v, model=%s",
-				resp.Status, resp.ModelLoaded, resp.ModelName)
-
 			if resp.Status == "healthy" && resp.ModelLoaded {
-				log.Printf("[startup]  Python ML service is healthy. Model [%s] loaded. Worker starting.", resp.ModelName)
+				slog.Info("ML service healthy", "attempt", attempt, "model", resp.ModelName,
+					"backend", resp.Backend)
 				return client
 			}
-			log.Printf("[startup] ML service not ready yet (status=%s, model_loaded=%v)", resp.Status, resp.ModelLoaded)
+			slog.Warn("ML service not ready yet", "attempt", attempt, "max_attempts", maxRetries,
+				"status", resp.Status, "model_loaded", resp.ModelLoaded)
 
 			if attempt < maxRetries {
-				log.Printf("[startup] Retrying in %v ...", retryDelay)
 				time.Sleep(retryDelay)
 			}
 
 		}
 	}
 
-	log.Fatalf("[startup]  Python ML service not healthy after %d attempts. Refusing to start.", maxRetries)
+	logging.Fatal("ML service not healthy, refusing to start", "max_attempts", maxRetries)
 	return nil
 }
 
 func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.PredictResponce, error) {
 	startTime := time.Now()
 
-	log.Printf("[%s] Received request : %s (text: %s)", s.workerID, req.RequestId, req.InputText)
+	// The prompt text itself is not logged: prompts can hold user data, and logs
+	// are kept and copied far more widely than requests. Its length is enough.
+	log := slog.With("request_id", req.RequestId)
+	log.InfoContext(ctx, "request received", "input_chars", len(req.InputText))
 
 	respCh := make(chan *queue.QueuedResponse, 1)
 
@@ -132,13 +132,14 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 
 	if err := s.queue.Enqueue(queuedReq); err != nil {
 		s.metrics.Rejected.Inc()
-		log.Printf("[%s] Queue full — rejecting %s (depth: %d/%d)", s.workerID, req.RequestId, s.queue.Depth(), s.queue.Capacity())
+		log.WarnContext(ctx, "queue full, rejecting",
+			"queue_depth", s.queue.Depth(), "queue_capacity", s.queue.Capacity())
 		return nil, status.Error(codes.ResourceExhausted, "worker queue full")
 	}
 
 	s.metrics.Enqueued.Inc()
-	log.Printf("[%s] Enqueued %s (queue depth: %d/%d)",
-		s.workerID, req.RequestId, s.queue.Depth(), s.queue.Capacity())
+	log.InfoContext(ctx, "enqueued",
+		"queue_depth", s.queue.Depth(), "queue_capacity", s.queue.Capacity())
 
 	select {
 	case result := <-respCh:
@@ -146,8 +147,8 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 			return nil, result.Err
 		}
 		totalLatency := time.Since(startTime).Milliseconds()
-		log.Printf("[%s] Completed %s — queue: %dms, compute: %dms, total: %dms",
-			s.workerID, req.RequestId, result.QueueWaitMs, result.InferTimeMs, totalLatency)
+		log.InfoContext(ctx, "request completed", "queue_wait_ms", result.QueueWaitMs,
+			"compute_ms", result.InferTimeMs, "total_ms", totalLatency)
 
 		return &pb.PredictResponce{
 			RequestId:  req.RequestId,
@@ -164,39 +165,38 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 		}, nil
 
 	case <-ctx.Done():
-		log.Printf("[%s] Request %s cancelled while in queue", s.workerID, req.RequestId)
+		log.WarnContext(ctx, "cancelled while in queue", "error", ctx.Err())
 		return nil, status.Errorf(codes.Canceled, "request cancelled: %v", ctx.Err())
 	}
 
 }
 
-func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.MLServiceClient, workerID string, n int, m *metrics.WorkerMetrics) {
+func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.MLServiceClient, n int, m *metrics.WorkerMetrics) {
 	for i := 0; i < n; i++ {
 		id := i + 1
 		go func() {
-			log.Printf("[%s] Processor %d started", workerID, id)
 			for {
 				req, err := q.Dequeue(ctx)
 				if err != nil {
-					log.Printf("[%s] Processor %d stopping: %v", workerID, id, err)
+					slog.Info("processor stopping", "processor", id, "reason", err.Error())
 					return
 				}
-				processRequest(req, mlClient, workerID, id, m)
+				processRequest(req, mlClient, id, m)
 			}
 		}()
 	}
 }
 
-func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, workerID string, processorID int, m *metrics.WorkerMetrics) {
+func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, processorID int, m *metrics.WorkerMetrics) {
 	queueWait := time.Since(req.EnqueuedAt)
 	queueWaitMs := queueWait.Milliseconds()
 	m.QueueWait.Observe(queueWait.Seconds())
 
-	log.Printf("[%s] Processor %d picked up %s (queue wait: %dms)",
-		workerID, processorID, req.RequestID, queueWaitMs)
+	log := slog.With("request_id", req.RequestID, "processor", processorID)
+	log.InfoContext(req.Ctx, "picked up", "queue_wait_ms", queueWaitMs)
 	if req.Ctx.Err() != nil {
 		m.Completed.WithLabelValues(metrics.OutcomeCancelled).Inc()
-		log.Printf("[%s] Skipping %s — client already cancelled", workerID, req.RequestID)
+		log.WarnContext(req.Ctx, "skipped, client already cancelled")
 		req.RespCh <- &queue.QueuedResponse{
 			Err: status.Errorf(codes.Canceled, "cancelled before processing"),
 		}
@@ -229,7 +229,8 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, wor
 			outcome = metrics.OutcomeCancelled
 		}
 		m.Completed.WithLabelValues(outcome).Inc()
-		log.Printf("[%s] InferBatch failed for %s: %v", workerID, req.RequestID, err)
+		log.ErrorContext(req.Ctx, "inference failed", "outcome", outcome,
+			"code", status.Code(err).String(), "inference_ms", inferDuration.Milliseconds(), "error", err)
 		req.RespCh <- &queue.QueuedResponse{Err: fmt.Errorf("inference failed: %w", err)}
 		return
 	}
@@ -245,7 +246,7 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, wor
 	result := mlResp.Result[0]
 	if result.Error != "" {
 		m.Completed.WithLabelValues(metrics.OutcomeModelError).Inc()
-		log.Printf("[%s] Model error for %s: %s", workerID, req.RequestID, result.Error)
+		log.ErrorContext(req.Ctx, "model error", "error", result.Error)
 		req.RespCh <- &queue.QueuedResponse{Err: fmt.Errorf("model error: %s", result.Error)}
 		return
 	}
@@ -256,8 +257,7 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, wor
 	m.InferDuration.Observe(inferDuration.Seconds())
 	m.Completed.WithLabelValues(metrics.OutcomeOK).Inc()
 	inferTimeMs := inferDuration.Milliseconds()
-	log.Printf("[%s] Processor %d — %s done: %d tokens, %dms inference",
-		workerID, processorID, req.RequestID, result.TokenGenerated, inferTimeMs)
+	log.InfoContext(req.Ctx, "inference done", "tokens", result.TokenGenerated, "inference_ms", inferTimeMs)
 	req.RespCh <- &queue.QueuedResponse{
 		OutputText:      result.Text,
 		TokensGenerated: result.TokenGenerated,
@@ -282,11 +282,13 @@ func warmUp(mlClient mlpb.MLServiceClient, hs *health.Server) {
 
 		switch {
 		case err != nil:
-			log.Printf("[warmup] attempt %d failed after %v: %v", attempt, took, err)
-		case len(resp.Result) == 0 || resp.Result[0].Error != "":
-			log.Printf("[warmup] attempt %d: model returned no usable result err:%v", attempt, resp.Result[0].Error)
+			slog.Warn("warmup failed", "attempt", attempt, "took_ms", took.Milliseconds(), "error", err)
+		case len(resp.Result) == 0:
+			slog.Warn("warmup: ML service returned no results", "attempt", attempt)
+		case resp.Result[0].Error != "":
+			slog.Warn("warmup: model error", "attempt", attempt, "error", resp.Result[0].Error)
 		default:
-			log.Printf("[warmup] done in %v (attempt %d) — marking ready", took, attempt)
+			slog.Info("warmup done, marking ready", "attempt", attempt, "took_ms", took.Milliseconds())
 			hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 			return
 		}
@@ -304,11 +306,11 @@ func warmUp(mlClient mlpb.MLServiceClient, hs *health.Server) {
 
 func main() {
 	flag.Parse()
+	logging.Setup("worker", "worker_id", *workerID)
 
 	mlClient := connectToMLservice(*pythonMLAddr)
 
 	q := queue.NewBoundedQueue(*queueCap)
-	log.Printf("[startup] Bounded queue ready (capacity: %d)", *queueCap)
 
 	m := metrics.NewWorkerMetrics(*workerID)
 	m.QueueCapacity.Set(float64(*queueCap))
@@ -317,13 +319,12 @@ func main() {
 
 	processorCtx, cancelProcessors := context.WithCancel(context.Background())
 	defer cancelProcessors()
-	startProcessors(processorCtx, q, mlClient, *workerID, *numProcessors, m)
-	log.Printf("[startup] %d processor goroutines started", *numProcessors)
+	startProcessors(processorCtx, q, mlClient, *numProcessors, m)
 
 	//TCP listen
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
-		log.Fatalf("Failed to listen : %v", err)
+		logging.Fatal("failed to listen", "port", *port, "error", err)
 	}
 
 	grpcServer := grpc.NewServer(grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -344,14 +345,15 @@ func main() {
 
 	go handleShutdown(grpcServer, hs, cancelProcessors, metricsSrv, q)
 
-	log.Printf("[startup] Worker [%s] listening — port:%d  metrics:%d  ml:%s  queue:%d  processors:%d",
-		*workerID, *port, *metricsPort, *pythonMLAddr, *queueCap, *numProcessors)
+	slog.Info("worker listening", "port", *port, "metrics_port", *metricsPort,
+		"ml_addr", *pythonMLAddr, "queue_capacity", *queueCap, "processors", *numProcessors,
+		"max_tokens", *maxTokens)
 
 	go warmUp(mlClient, hs)
 	if err := grpcServer.Serve(lis); err != nil {
-		log.Fatalf("Failed to serve:% v", err)
+		logging.Fatal("failed to serve", "error", err)
 	}
-	log.Printf("[shutdown] Worker [%s] stopped", *workerID)
+	slog.Info("worker stopped")
 }
 
 // handleShutdown drains in-flight work on SIGTERM/SIGINT instead of letting
@@ -369,8 +371,8 @@ func handleShutdown(grpcServer *grpc.Server, hs *health.Server, cancelProcessors
 	// Report NOT_SERVING on every health service, and ignore later updates, so a
 	// warm-up that finishes mid-shutdown cannot flip the pod back to ready.
 	hs.Shutdown()
-	log.Printf("[shutdown] %v received — refusing new requests, draining %d queued (timeout %v)",
-		sig, q.Depth(), *drainTimeout)
+	slog.Info("shutdown: signal received, refusing new requests and draining",
+		"signal", sig.String(), "queue_depth", q.Depth(), "drain_timeout", drainTimeout.String())
 
 	drained := make(chan struct{})
 	go func() {
@@ -380,10 +382,10 @@ func handleShutdown(grpcServer *grpc.Server, hs *health.Server, cancelProcessors
 
 	select {
 	case <-drained:
-		log.Printf("[shutdown] all in-flight requests completed")
+		slog.Info("shutdown: all in-flight requests completed")
 	case <-time.After(*drainTimeout):
-		log.Printf("[shutdown] drain timed out after %v — forcing stop, %d requests dropped",
-			*drainTimeout, q.Depth())
+		slog.Warn("shutdown: drain timed out, forcing stop",
+			"drain_timeout", drainTimeout.String(), "dropped", q.Depth())
 		grpcServer.Stop()
 	}
 

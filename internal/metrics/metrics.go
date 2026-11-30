@@ -7,7 +7,7 @@ package metrics
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -179,10 +179,10 @@ func Serve(addr string, reg *prometheus.Registry) *http.Server {
 	srv := &http.Server{Addr: addr, Handler: mux}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("[metrics] server error on %s: %v", addr, err)
+			slog.Error("metrics server error", "addr", addr, "error", err)
 		}
 	}()
-	log.Printf("[metrics] exposing /metrics on %s", addr)
+	slog.Info("metrics listening", "addr", addr)
 	return srv
 }
 

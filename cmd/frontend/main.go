@@ -4,7 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/montugol32/inference-system/internal/logging"
 	"github.com/montugol32/inference-system/internal/metrics"
 	pb "github.com/montugol32/inference-system/proto/inference"
 	"google.golang.org/grpc"
@@ -51,7 +52,10 @@ func shouldTryNextWorker(err error) bool {
 
 func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.PredictResponce, error) {
 	startTime := time.Now()
-	log.Printf("[Frontend] Received request:%s", req.RequestId)
+	// Shadows the log package on purpose: every line here carries request_id, and
+	// a leftover log.Printf in this function would no longer compile.
+	log := slog.With("request_id", req.RequestId)
+	log.InfoContext(ctx, "request received")
 
 	// One deadline covers every attempt, so retries can't extend past what the
 	// client agreed to wait.
@@ -77,8 +81,8 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 			f.metrics.Requests.WithLabelValues("ok").Inc()
 			elapsed := time.Since(startTime)
 			f.metrics.Latency.Observe(elapsed.Seconds())
-			log.Printf("[Frontend] Completed request :%s (total:%dms,worker:%s,attempts:%d)",
-				req.RequestId, elapsed.Milliseconds(), resp.WorkerId, i+1)
+			log.InfoContext(ctx, "request completed",
+				"total_ms", elapsed.Milliseconds(), "worker_id", resp.WorkerId, "peer", addr, "attempts", i+1)
 			return resp, nil
 		}
 		code := status.Code(err)
@@ -87,25 +91,27 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 
 		if !shouldTryNextWorker(err) {
 			f.metrics.Requests.WithLabelValues("error").Inc()
-			log.Printf("[Frontend] Request %s failed on %s: %v", req.RequestId, addr, err)
+			log.ErrorContext(ctx, "request failed",
+				"peer", addr, "code", code.String(), "attempt", i+1, "error", err)
 			return nil, err
 		}
 
 		f.metrics.Retries.Inc()
-		log.Printf("[Frontend] Worker %s shed request %s (%s) — trying next worker (attempt %d/%d)",
-			addr, req.RequestId, code, i+1, *maxAttempts)
+		log.WarnContext(ctx, "worker shed request, trying next",
+			"peer", addr, "code", code.String(), "attempt", i+1, "max_attempts", *maxAttempts)
 	}
 
 	// Every worker shed the request: the whole pool is saturated, so tell the
 	// client to back off rather than reporting a per-worker error.
 	f.metrics.Requests.WithLabelValues("exhausted").Inc()
-	log.Printf("[Frontend] All %d workers shed request %s — rejecting", *maxAttempts, req.RequestId)
+	log.WarnContext(ctx, "all attempts shed, rejecting", "max_attempts", *maxAttempts)
 	return nil, status.Errorf(codes.ResourceExhausted,
 		"all %d attempts shed, last error: %v", *maxAttempts, lastErr)
 }
 
 func main() {
 	flag.Parse()
+	logging.Setup("frontend")
 
 	conn, err := grpc.NewClient(
 		*target,
@@ -114,7 +120,7 @@ func main() {
 		grpc.WithIdleTimeout(0),
 	)
 	if err != nil {
-		log.Fatalf("failed to create client for %s: %v", *target, err)
+		logging.Fatal("failed to create client", "target", *target, "error", err)
 	}
 	conn.Connect()
 	m := metrics.NewFrontendMetrics()
@@ -129,20 +135,20 @@ func main() {
 	// grpc server
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
-		log.Fatalf("failed to listen:%v", err)
+		logging.Fatal("failed to listen", "port", *port, "error", err)
 	}
 	grpsServer := grpc.NewServer()
 	pb.RegisterInferenceServiceServer(grpsServer, frontend)
 
 	go handleShutdown(grpsServer, metricsSrv)
 
-	log.Printf("Frontend listing on port %d (metrics :%d)", *port, *metricsPort)
-	log.Printf("Routing to %s (round_robin, max %d attempts)", *target, *maxAttempts)
+	slog.Info("frontend listening", "port", *port, "metrics_port", *metricsPort,
+		"target", *target, "lb_policy", "round_robin", "max_attempts", *maxAttempts)
 
 	if err := grpsServer.Serve(lis); err != nil {
-		log.Fatalf("Failed to serve:%v", err)
+		logging.Fatal("failed to serve", "error", err)
 	}
-	log.Printf("[shutdown] Frontend stopped")
+	slog.Info("frontend stopped")
 }
 
 func handleShutdown(grpcServer *grpc.Server, metricsSrv *http.Server) {
@@ -150,7 +156,8 @@ func handleShutdown(grpcServer *grpc.Server, metricsSrv *http.Server) {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	sig := <-sigCh
 
-	log.Printf("[shutdown] %v received — draining in-flight requests (timeout %v)", sig, *drainTimeout)
+	slog.Info("shutdown: signal received, draining in-flight requests",
+		"signal", sig.String(), "drain_timeout", drainTimeout.String())
 
 	drained := make(chan struct{})
 	go func() {
@@ -160,9 +167,9 @@ func handleShutdown(grpcServer *grpc.Server, metricsSrv *http.Server) {
 
 	select {
 	case <-drained:
-		log.Printf("[shutdown] all in-flight requests completed")
+		slog.Info("shutdown: all in-flight requests completed")
 	case <-time.After(*drainTimeout):
-		log.Printf("[shutdown] drain timed out after %v — forcing stop", *drainTimeout)
+		slog.Warn("shutdown: drain timed out, forcing stop", "drain_timeout", drainTimeout.String())
 		grpcServer.Stop()
 	}
 
