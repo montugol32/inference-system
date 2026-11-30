@@ -1,0 +1,19 @@
+# The Grafana dashboard as a ConfigMap (Phase 7.3). Grafana's sidecar loads every
+# ConfigMap in `monitoring` labelled grafana_dashboard=1 and reloads on change:
+#   kubectl apply -k k8s/monitoring/dashboards
+# inference.json is the source of truth; edits made in the Grafana UI are lost on
+# restart unless exported back to this file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: monitoring
+
+configMapGenerator:
+  - name: grafana-dashboard-inference
+    files:
+      - inference.json
+    options:
+      labels:
+        grafana_dashboard: "1"
+      # A stable name: the sidecar watches by label, and a hash suffix would leave
+      # an old ConfigMap (and a duplicate dashboard) behind on every change.
+      disableNameSuffixHash: true

@@ -1,0 +1,65 @@
+# Grafana for the local kind cluster (Phase 7.3).
+# Chart: grafana-community/helm-charts grafana 14.7.0 (Grafana 13.3.2). The chart in
+# the old grafana/helm-charts repo is deprecated. Install from the verified file:
+#   helm install grafana ~/charts/grafana-14.7.0.tgz -n monitoring -f k8s/monitoring/grafana-values.yaml
+#   kubectl apply -k k8s/monitoring/dashboards
+#   kubectl -n monitoring port-forward svc/grafana 3000:80     # http://localhost:3000
+
+# Nothing to keep: data sources and dashboards come from this file and the repo,
+# so a lost pod loses nothing.
+persistence:
+  enabled: false
+
+# The chart's `helm test` pod; not used here.
+testFramework:
+  enabled: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 384Mi
+
+grafana.ini:
+  analytics:
+    check_for_updates: false
+    reporting_enabled: false
+  # Anyone reaching the port-forward can view dashboards without logging in. Fine for
+  # a local cluster; never in production. Editing still needs the admin login, whose
+  # password the chart stores in Secret monitoring/grafana:
+  #   kubectl -n monitoring get secret grafana -o jsonpath='{.data.admin-password}' | base64 -d
+  auth.anonymous:
+    enabled: true
+    org_role: Viewer
+
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        # Fixed uid: the dashboard JSON refers to its data source by this uid.
+        uid: prometheus
+        url: http://prometheus-server.monitoring.svc
+        access: proxy
+        isDefault: true
+        jsonData:
+          # Matches the scrape interval, so rate() windows and $__rate_interval are
+          # never shorter than one scrape.
+          timeInterval: 15s
+
+# The dashboards sidecar loads every ConfigMap in this namespace labelled
+# grafana_dashboard=1 (k8s/monitoring/dashboards), and picks up changes live.
+sidecar:
+  # A Python process watching the Kubernetes API; it was OOMKilled at 96Mi.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 192Mi
+  dashboards:
+    enabled: true
+    label: grafana_dashboard
+    labelValue: "1"

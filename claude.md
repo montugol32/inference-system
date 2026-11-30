@@ -36,7 +36,9 @@ A production-quality, containerized distributed ML inference system.
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
   frontend v0.7.1 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
-  releases `prometheus` and `prometheus-adapter`. Load balancing, warm-up
+  releases `prometheus`, `prometheus-adapter` and `grafana` (community chart
+  14.7.0; dashboard from `k8s/monitoring/dashboards`). Namespace
+  `observability` runs Jaeger 2.23 (`k8s/observability/jaeger.yaml`). Load balancing, warm-up
   gating, scale-up discovery, autoscaling, clean pod shutdown (~5s) and
   cancellable generation are all verified. Manifests are Kustomize:
   `k8s/base/` + `k8s/overlays/local/`; deploy with `kubectl apply -k

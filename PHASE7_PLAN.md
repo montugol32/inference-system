@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 7 is done, so two documents never
 describe the same system.
 **Written:** 2026-11-29
-**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 next.
+**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 ✅ (2026-12-01); 7.4 next.
 **Where:** laptop + the kind cluster. Phase 7 needs no GPU and no Colab units; the
 kind deployment runs the llama.cpp backend.
 
@@ -265,7 +265,7 @@ bumped in `k8s/overlays/local`.
   start + monotonic elapsed time; Python uses plain wall time. Not a code bug, and not
   expected on a normal host.
 
-### 7.3 — Grafana dashboard
+### 7.3 — Grafana dashboard — ✅ DONE 2026-12-01
 - Grafana Helm release in `monitoring`; datasources and dashboard provisioned from the
   repo; frontend scraping fixed if needed.
 - **Done when** `bin/client -n 200 -c 50` shows on the dashboard as it runs: requests/s
@@ -274,6 +274,44 @@ bumped in `k8s/overlays/local`.
 - **Prediction:** the 15s scrape interval makes the panels lag the load by up to ~15–30s.
   Exact per-request numbers stay the client's and Jaeger's job; the dashboard is for
   trends.
+- **Decisions at review (2026-12-01):**
+  1. **Chart moved.** The Grafana chart in `grafana/helm-charts` is deprecated (last
+     release 10.5.15). We use `grafana-community/helm-charts` **14.7.0 (Grafana 13.3.2)**,
+     curl + sha256 checked against the index digest.
+  2. **No Jaeger data source; the dashboard links to the Jaeger UI.** Jaeger 2.23 serves
+     only `/api/v3`.
+  3. **Frontend scraping fixed in the base:** `frontend_*` was never collected because
+     the pod lacked the `prometheus.io/*` annotations.
+- **Built:**
+  - `k8s/monitoring/grafana-values.yaml`: no persistence; anonymous Viewer; the
+    Prometheus data source with fixed uid `prometheus`; the dashboards sidecar
+    watching label `grafana_dashboard=1`.
+  - `k8s/monitoring/dashboards/` (`inference.json` + a kustomization generating the
+    ConfigMap): 11 panels, every query checked against Prometheus before install.
+- **Fixed on the way:** the sidecar was OOMKilled at a 96Mi limit, so it now has 192Mi.
+- **Result:**
+  - Grafana healthy; data source test OK; dashboard visible without login; all 15
+    panel queries return data through Grafana.
+  - **The load run used `-n 40 -c 10`, not the planned `-n 200 -c 50`.** At ~0.2
+    completions/s, 50 in flight means ~250s of queueing, far past the frontend's 90s
+    deadline, so the run would have shown mostly timeouts.
+  - What the dashboard showed:
+    - queue depth 4–6 per pod; busy processors 1 per pod throughout;
+    - the HPA took **pods serving 2 → 3** at ~60s;
+    - ok/s rose to 0.24–0.30; p95 rose to ~80s;
+    - **no sheds**, as predicted with a 100-deep queue.
+  - The client agreed: 39 OK, 1 DeadlineExceeded, p95 68s.
+- **What the panels taught:**
+  - **The p95 panel read ~83s; the client measured 68s.** The histogram has buckets at
+    60s and 90s only, and `histogram_quantile` interpolates between them. Add finer
+    buckets around 60s if that range ever matters.
+  - **The new pod got 2 of 40 requests** and sat at queue 0 while `59hf2` held 5–6. A
+    new pod is discovered only when connections recycle (`MaxConnectionAge` ≤ 30s),
+    and round_robin ignores load. More 7.4 baseline.
+- **The Jaeger data source, tested anyway:** a temporary one, URL
+  `http://jaeger.observability.svc:16686`, failed with `404 Not Found`. Grafana uses
+  the old REST API. Left for later: Grafana's preview `jaegerEnableGrpcEndpoint` flag
+  plus exposing Jaeger's gRPC query port 16685.
 
 ### 7.4 — Load-aware routing, measured
 - `--lb-policy` on the frontend (`round_robin` | `least_request`, and optionally

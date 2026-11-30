@@ -11,6 +11,13 @@ spec:
     metadata:
       labels:
         app: frontend
+      # Opt in to Prometheus scraping, like the worker pods (Phase 7.3): without
+      # these, frontend_* metrics (request outcomes, end-to-end latency) were never
+      # collected.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: frontend

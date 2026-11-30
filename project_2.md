@@ -409,6 +409,28 @@ Notes:
   microseconds. So don't order lines from different services by the time string.
 - **vLLM's own log lines stay plain text;** the service's own lines are JSON.
 
+### 4.0c Dashboard (Grafana, Phase 7.3)
+
+Grafana 13.3.2 (community chart 14.7.0) in namespace `monitoring`, on the existing
+Prometheus. Data source and dashboard are provisioned from the repo:
+`k8s/monitoring/grafana-values.yaml`, plus `k8s/monitoring/dashboards/inference.json`
+loaded through a ConfigMap by the chart's sidecar.
+
+- **Open it:** `kubectl -n monitoring port-forward svc/grafana 3000:80` →
+  http://localhost:3000, dashboard "Inference system". Viewing needs no login.
+  Editing needs admin; the password is in Secret `monitoring/grafana`.
+- **Panels:**
+  - requests/s by outcome; end-to-end p50/p95/p99; requests per worker;
+  - queue depth and busy processors per pod; sheds/s;
+  - queue-wait and inference p95 per pod (the slow-pod detector);
+  - worker outcomes/s; ML container CPU (cAdvisor); pods serving.
+- **Change the dashboard in the file**, then `kubectl apply -k k8s/monitoring/dashboards`;
+  the sidecar reloads it. UI edits are lost on restart.
+- **Traces** are a link to the Jaeger UI. Grafana's Jaeger data source fails with 404
+  against Jaeger 2.23 (`PHASE7_PLAN.md` 7.3).
+- **Percentiles are bucket estimates:** a 68s p95 showed as ~83s between the 60s and
+  90s buckets.
+
 ### 4.0b Tracing (all services, Phase 7.2)
 
 OpenTelemetry in all three services, exported to Jaeger
@@ -814,6 +836,9 @@ helm install prometheus ~/charts/prometheus-29.33.1.tgz -n monitoring --create-n
   -f k8s/monitoring/prometheus-values.yaml
 helm install prometheus-adapter ~/charts/prometheus-adapter-5.3.0.tgz -n monitoring \
   -f k8s/monitoring/prometheus-adapter-values.yaml
+helm install grafana ~/charts/grafana-14.7.0.tgz -n monitoring \
+  -f k8s/monitoring/grafana-values.yaml          # Phase 7.3; chart from grafana-community
+kubectl apply -k k8s/monitoring/dashboards        # the dashboard ConfigMap
 # The HPA is part of the overlay, so `apply -k` above already created it. Until the
 # adapter is up it shows TARGETS <unknown> and holds minReplicas (2) — harmless.
 ```
@@ -1438,7 +1463,6 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 - vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
-- Grafana dashboards (Phase 7.3)
 - Streaming responses
 - Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
 
@@ -1446,7 +1470,8 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 7.3: Grafana dashboard (7.1 JSON logs ✅, 7.2 tracing ✅)
+1. Phase 7.4: load-aware routing, round_robin vs least_request with one slow pod
+   (7.1 logs ✅, 7.2 tracing ✅, 7.3 dashboard ✅)
    — see PHASE7_PLAN.md
 Later: M4–M5, vLLM on Kubernetes with a GPU (needs a rented GPU VM)
 ```
