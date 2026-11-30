@@ -12,6 +12,10 @@ import grpc
 from llm import jsonlog
 jsonlog.setup("ml")
 
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, StatusCode
+from llm import tracing
+
 import proto.ml_service.ml_service_pb2 as ml_service_pb2
 import proto.ml_service.ml_service_pb2_grpc as ml_service_pb2_grpc
 
@@ -23,6 +27,7 @@ from llm.inference_engine import LLMInferenceEngine, LLMConfig, BackendType
 STOP_GRACE_S = 10
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
 
 class MLService(ml_service_pb2_grpc.MLServiceServicer):
     def __init__(self, args):
@@ -72,6 +77,27 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
         )
 
     async def InferBatch(self, request, context):
+        # The server span for this RPC, continuing the worker's trace: its parent
+        # comes from the `traceparent` header in the gRPC metadata. Everything below,
+        # including the llama.cpp thread (asyncio.to_thread copies the context) and
+        # the JSON log lines, runs inside it.
+        with tracer.start_as_current_span(
+            "InferBatch",
+            context=tracing.extract_context(context.invocation_metadata()),
+            kind=SpanKind.SERVER,
+            attributes={"request_id": request.batch_id, "backend": self.backend.value,
+                        "prompts": len(request.prompts)},
+        ) as span:
+            try:
+                return await self._infer_batch(request, context)
+            except asyncio.CancelledError:
+                # The caller left. Not an exception the span would otherwise record:
+                # CancelledError is a BaseException.
+                span.set_attributes({"cancelled": True})
+                span.set_status(StatusCode.ERROR, "caller cancelled")
+                raise
+
+    async def _infer_batch(self, request, context):
         batch_start = time.time()
         promts = request.prompts
         batch_id = request.batch_id or "unknow"
@@ -183,6 +209,7 @@ async def serve(args):
     # not capped by a max_workers count (the old server allowed 10).
     server = grpc.aio.server()
 
+    tracing.setup("ml")
     servicer = MLService(args)
 
     # Before listening: in Kubernetes the worker's startup wait and the probes keep
@@ -216,6 +243,7 @@ async def serve(args):
 
     await server.wait_for_termination()
     servicer.shutdown()
+    tracing.shutdown()   # flush the spans still buffered for export
     logger.info("ML service stopped")
 
 

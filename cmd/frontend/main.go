@@ -14,7 +14,12 @@ import (
 
 	"github.com/montugol32/inference-system/internal/logging"
 	"github.com/montugol32/inference-system/internal/metrics"
+	"github.com/montugol32/inference-system/internal/tracing"
 	pb "github.com/montugol32/inference-system/proto/inference"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -56,6 +61,9 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 	// a leftover log.Printf in this function would no longer compile.
 	log := slog.With("request_id", req.RequestId)
 	log.InfoContext(ctx, "request received")
+	// Makes the trace findable in Jaeger by request id (Tags: request_id=...), the
+	// bridge from a log line or a client error to the full trace.
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("request_id", req.RequestId))
 
 	// One deadline covers every attempt, so retries can't extend past what the
 	// client agreed to wait.
@@ -112,12 +120,16 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 func main() {
 	flag.Parse()
 	logging.Setup("frontend")
+	shutdownTracing := tracing.Setup(context.Background(), "frontend")
 
 	conn, err := grpc.NewClient(
 		*target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"round_robin":{}}]}`),
 		grpc.WithIdleTimeout(0),
+		// A client span per call to a worker, and the traceparent header that makes
+		// the worker's spans children of ours.
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 	)
 	if err != nil {
 		logging.Fatal("failed to create client", "target", *target, "error", err)
@@ -137,7 +149,9 @@ func main() {
 	if err != nil {
 		logging.Fatal("failed to listen", "port", *port, "error", err)
 	}
-	grpsServer := grpc.NewServer()
+	// A server span per incoming request: the root of each trace.
+	grpsServer := grpc.NewServer(grpc.StatsHandler(otelgrpc.NewServerHandler(
+		otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))))
 	pb.RegisterInferenceServiceServer(grpsServer, frontend)
 
 	go handleShutdown(grpsServer, metricsSrv)
@@ -147,6 +161,12 @@ func main() {
 
 	if err := grpsServer.Serve(lis); err != nil {
 		logging.Fatal("failed to serve", "error", err)
+	}
+	// Serve returns after the drain: flush the spans still buffered for export.
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := shutdownTracing(flushCtx); err != nil {
+		slog.Warn("tracing flush failed", "error", err)
 	}
 	slog.Info("frontend stopped")
 }

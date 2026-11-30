@@ -8,6 +8,9 @@ from typing import Callable, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
+# API only: with no tracer provider configured (tracing off), these spans are no-ops.
+from opentelemetry import trace
+
 try:
     from llama_cpp import Llama, StoppingCriteriaList
     LLAMA_CPP_AVAILABLE = True
@@ -17,6 +20,7 @@ except ImportError:
     logging.getLogger(__name__).warning("llama-cpp-python not installed")
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
 
 class BackendType(Enum):
     LLAMA_CPP = "llama_cpp"
@@ -82,16 +86,23 @@ class LLMInferenceEngine:
                  temperature: Optional[float] = None, top_p: Optional[float] = None,
                  should_stop: Optional[Callable[[], bool]] = None) -> InferenceResult:
         lock_start = time.time()
+        lock_start_ns = time.time_ns()
         max_tokens = max_tokens or self.config.max_token
         temperature = temperature or self.config.temprature
         top_p = top_p or self.config.top_p
 
         with self._model_lock:
             wait_ms = int((time.time() - lock_start) * 1000)
+            # Recorded after the fact, from lock_start to now. This runs in the
+            # asyncio.to_thread worker, which copied the caller's context, so the
+            # span's parent is the InferBatch server span.
+            tracer.start_span("model.lock_wait", start_time=lock_start_ns,
+                              attributes={"lock_wait_ms": wait_ms}).end()
 
             # The caller may have given up while we waited for the lock.
             # Skip the model entirely, including prompt prefill.
             if should_stop is not None and should_stop():
+                trace.get_current_span().set_attribute("skipped_after_lock_wait", True)
                 return InferenceResult(
                     text="", tokens_generated=0, time_ms=0,
                     token_per_second=0, error="cancelled", wait_ms=wait_ms,
@@ -106,41 +117,51 @@ class LLMInferenceEngine:
                 )
 
             start_time = time.time()
-            try:
-                output = self.model(
-                    prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    echo=False,
-                    stopping_criteria=stopping_criteria,
-                )
-                generate_text = output['choices'][0]['text']
-                elapsed_time = int((time.time() - start_time) * 1000)
+            with tracer.start_as_current_span("model.generate", attributes={
+                    "max_tokens": max_tokens, "backend": "llama_cpp"}) as span:
+                return self._run(prompt, max_tokens, temperature, top_p, stopping_criteria,
+                                 should_stop, start_time, wait_ms, span)
 
-                # Real token count from llama.cpp, not a word count.
-                tokens_generated = output['usage']['completion_tokens']
-                tokens_per_second = (tokens_generated / elapsed_time) * 1000 if elapsed_time > 0 else 0
+    def _run(self, prompt, max_tokens, temperature, top_p, stopping_criteria,
+             should_stop, start_time, wait_ms, span) -> InferenceResult:
+        try:
+            output = self.model(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                echo=False,
+                stopping_criteria=stopping_criteria,
+            )
+            generate_text = output['choices'][0]['text']
+            elapsed_time = int((time.time() - start_time) * 1000)
 
-                # finish_reason is "stop" for both a natural end and our
-                # criterion, so ask should_stop again to tell them apart.
-                cancelled = should_stop is not None and should_stop()
+            # Real token count from llama.cpp, not a word count.
+            tokens_generated = output['usage']['completion_tokens']
+            tokens_per_second = (tokens_generated / elapsed_time) * 1000 if elapsed_time > 0 else 0
 
-                return InferenceResult(
-                    text=generate_text,
-                    tokens_generated=tokens_generated,
-                    time_ms=elapsed_time,
-                    token_per_second=tokens_per_second,
-                    error="cancelled" if cancelled else None,
-                    wait_ms=wait_ms,
-                )
-            except Exception as e:
-                elapsed_time = int((time.time() - start_time) * 1000)
-                return InferenceResult(
-                    text="", tokens_generated=0, time_ms=elapsed_time,
-                    token_per_second=0, error=str(e), wait_ms=wait_ms,
-                )
-    
+            # finish_reason is "stop" for both a natural end and our
+            # criterion, so ask should_stop again to tell them apart.
+            cancelled = should_stop is not None and should_stop()
+            span.set_attributes({"tokens": tokens_generated, "cancelled": cancelled})
+
+            return InferenceResult(
+                text=generate_text,
+                tokens_generated=tokens_generated,
+                time_ms=elapsed_time,
+                token_per_second=tokens_per_second,
+                error="cancelled" if cancelled else None,
+                wait_ms=wait_ms,
+            )
+        except Exception as e:
+            elapsed_time = int((time.time() - start_time) * 1000)
+            span.record_exception(e)
+            span.set_status(trace.StatusCode.ERROR, str(e))
+            return InferenceResult(
+                text="", tokens_generated=0, time_ms=elapsed_time,
+                token_per_second=0, error=str(e), wait_ms=wait_ms,
+            )
+
     def generate_batch(self, prompts: List[str], max_tokens: Optional[int] = None,
                        temperature: Optional[float] = None, top_p: Optional[float] = None,
                        should_stop: Optional[Callable[[], bool]] = None) -> List[InferenceResult]:

@@ -1,0 +1,71 @@
+# Jaeger v2 all-in-one: receives traces over OTLP and serves the UI (Phase 7.2).
+# Infrastructure, not part of the app overlay; apply it on its own:
+#   kubectl apply -f k8s/observability/jaeger.yaml
+#   kubectl -n observability port-forward svc/jaeger 16686:16686   # UI: http://localhost:16686
+#
+# In-memory storage: traces are lost when the pod restarts, and the memory limit
+# caps how many it holds. Fine for a local cluster whose job is learning and
+# debugging, not keeping history.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  namespace: observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+    spec:
+      containers:
+        - name: jaeger
+          # The image's built-in all-in-one config: memory storage, OTLP receivers,
+          # query UI. It sets JAEGER_LISTEN_HOST=0.0.0.0, so the receivers accept
+          # connections from other pods (not only localhost).
+          image: jaegertracing/jaeger:2.23.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: ui
+              containerPort: 16686
+          readinessProbe:
+            tcpSocket:
+              port: 4317
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 384Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  namespace: observability
+spec:
+  selector:
+    app: jaeger
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+    - name: ui
+      port: 16686
+      targetPort: 16686

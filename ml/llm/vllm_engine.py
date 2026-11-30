@@ -4,6 +4,8 @@ import time
 import uuid
 from typing import List, Optional
 
+from opentelemetry import trace
+
 from llm.inference_engine import InferenceResult
 
 try:
@@ -20,6 +22,7 @@ except ImportError as e:
     ) from e
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
 
 # Batch sizes the warm-up runs before the service listens. On a T4, vLLM's attention
 # and top-p kernels are Triton kernels that compile on first use for each new
@@ -66,7 +69,26 @@ class VLLMEngine:
         self.engine = AsyncLLM.from_engine_args(engine_args)
         logger.info("vLLM engine ready", extra={"took_s": round(time.time() - start)})
 
-    async def generate(
+    async def generate(self, prompt: str, max_tokens: Optional[int] = None,
+                       temperature: Optional[float] = None, top_p: Optional[float] = None,
+                       request_id: str = "", prompt_index: int = 0) -> InferenceResult:
+        # One span per prompt. With gather, each prompt runs in its own task, and
+        # each task copies the context, so every span's parent is InferBatch.
+        with tracer.start_as_current_span("model.generate", attributes={
+                "backend": "vllm", "prompt_index": prompt_index}) as span:
+            try:
+                result = await self._generate(prompt, max_tokens, temperature, top_p,
+                                              request_id, prompt_index)
+            except asyncio.CancelledError:
+                span.set_attribute("cancelled", True)
+                raise
+            span.set_attributes({"tokens": result.tokens_generated, "ttft_ms": result.ttft_ms,
+                                 "cancelled": False})
+            if result.error:
+                span.set_status(trace.StatusCode.ERROR, result.error)
+            return result
+
+    async def _generate(
         self,
         prompt: str,
         max_tokens: Optional[int] = None,

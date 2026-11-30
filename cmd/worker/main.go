@@ -15,8 +15,15 @@ import (
 	"github.com/montugol32/inference-system/internal/logging"
 	"github.com/montugol32/inference-system/internal/metrics"
 	"github.com/montugol32/inference-system/internal/queue"
+	"github.com/montugol32/inference-system/internal/tracing"
 	pb "github.com/montugol32/inference-system/proto/inference"
 	mlpb "github.com/montugol32/inference-system/proto/ml_service"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -74,6 +81,9 @@ func connectToMLservice(addr string) mlpb.MLServiceClient {
 
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Client span per InferBatch call, and the traceparent header that links
+		// the ML service's spans into the same trace.
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 	)
 	if err != nil {
 		logging.Fatal("failed to create gRPC connection to ML service", "ml_addr", addr, "error", err)
@@ -187,16 +197,34 @@ func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.M
 	}
 }
 
+// tracer names the worker's own spans (the gRPC ones come from otelgrpc).
+var tracer = otel.Tracer("github.com/montugol32/inference-system/cmd/worker")
+
 func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, processorID int, m *metrics.WorkerMetrics) {
 	queueWait := time.Since(req.EnqueuedAt)
 	queueWaitMs := queueWait.Milliseconds()
 	m.QueueWait.Observe(queueWait.Seconds())
 
+	// queue.wait is recorded after the fact: the request was enqueued by Predict's
+	// goroutine and is dequeued here, so instead of handing a span between them we
+	// create it now with the enqueue time as its start. req.Ctx is Predict's
+	// context, which holds the server span, so the parent is right.
+	_, qspan := tracer.Start(req.Ctx, "queue.wait", trace.WithTimestamp(req.EnqueuedAt),
+		trace.WithAttributes(attribute.Int64("queue_wait_ms", queueWaitMs)))
+	qspan.End()
+
+	// worker.process covers the processor's work; the InferBatch client span (and
+	// so the whole ML side) hangs under it.
+	ctx, span := tracer.Start(req.Ctx, "worker.process", trace.WithAttributes(
+		attribute.String("request_id", req.RequestID), attribute.Int("processor", processorID)))
+	defer span.End()
+
 	log := slog.With("request_id", req.RequestID, "processor", processorID)
-	log.InfoContext(req.Ctx, "picked up", "queue_wait_ms", queueWaitMs)
-	if req.Ctx.Err() != nil {
+	log.InfoContext(ctx, "picked up", "queue_wait_ms", queueWaitMs)
+	if ctx.Err() != nil {
 		m.Completed.WithLabelValues(metrics.OutcomeCancelled).Inc()
-		log.WarnContext(req.Ctx, "skipped, client already cancelled")
+		span.SetAttributes(attribute.Bool("cancelled", true))
+		log.WarnContext(ctx, "skipped, client already cancelled")
 		req.RespCh <- &queue.QueuedResponse{
 			Err: status.Errorf(codes.Canceled, "cancelled before processing"),
 		}
@@ -208,7 +236,7 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 
 	computeStart := time.Now()
 
-	mlCtx, mlCancel := context.WithTimeout(req.Ctx, *mlTimeout)
+	mlCtx, mlCancel := context.WithTimeout(ctx, *mlTimeout)
 	defer mlCancel()
 
 	mlResp, err := mlClient.InferBatch(mlCtx, &mlpb.InferBatchRequest{
@@ -229,7 +257,9 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 			outcome = metrics.OutcomeCancelled
 		}
 		m.Completed.WithLabelValues(outcome).Inc()
-		log.ErrorContext(req.Ctx, "inference failed", "outcome", outcome,
+		span.SetStatus(otelcodes.Error, outcome)
+		span.SetAttributes(attribute.Bool("cancelled", outcome == metrics.OutcomeCancelled))
+		log.ErrorContext(ctx, "inference failed", "outcome", outcome,
 			"code", status.Code(err).String(), "inference_ms", inferDuration.Milliseconds(), "error", err)
 		req.RespCh <- &queue.QueuedResponse{Err: fmt.Errorf("inference failed: %w", err)}
 		return
@@ -237,6 +267,7 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 
 	if len(mlResp.Result) == 0 {
 		m.Completed.WithLabelValues(metrics.OutcomeEmptyResult).Inc()
+		span.SetStatus(otelcodes.Error, "empty result")
 		req.RespCh <- &queue.QueuedResponse{
 			Err: fmt.Errorf("ML service returned empty results for %s", req.RequestID),
 		}
@@ -246,7 +277,8 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 	result := mlResp.Result[0]
 	if result.Error != "" {
 		m.Completed.WithLabelValues(metrics.OutcomeModelError).Inc()
-		log.ErrorContext(req.Ctx, "model error", "error", result.Error)
+		span.SetStatus(otelcodes.Error, "model error")
+		log.ErrorContext(ctx, "model error", "error", result.Error)
 		req.RespCh <- &queue.QueuedResponse{Err: fmt.Errorf("model error: %s", result.Error)}
 		return
 	}
@@ -257,7 +289,8 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 	m.InferDuration.Observe(inferDuration.Seconds())
 	m.Completed.WithLabelValues(metrics.OutcomeOK).Inc()
 	inferTimeMs := inferDuration.Milliseconds()
-	log.InfoContext(req.Ctx, "inference done", "tokens", result.TokenGenerated, "inference_ms", inferTimeMs)
+	span.SetAttributes(attribute.Int("tokens", int(result.TokenGenerated)))
+	log.InfoContext(ctx, "inference done", "tokens", result.TokenGenerated, "inference_ms", inferTimeMs)
 	req.RespCh <- &queue.QueuedResponse{
 		OutputText:      result.Text,
 		TokensGenerated: result.TokenGenerated,
@@ -307,6 +340,8 @@ func warmUp(mlClient mlpb.MLServiceClient, hs *health.Server) {
 func main() {
 	flag.Parse()
 	logging.Setup("worker", "worker_id", *workerID)
+	shutdownTracing := tracing.Setup(context.Background(), "worker",
+		attribute.String("service.instance.id", *workerID))
 
 	mlClient := connectToMLservice(*pythonMLAddr)
 
@@ -327,10 +362,17 @@ func main() {
 		logging.Fatal("failed to listen", "port", *port, "error", err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.KeepaliveParams(keepalive.ServerParameters{
-		MaxConnectionAge:      *maxConnAge,
-		MaxConnectionAgeGrace: *maxConnAgeGrace,
-	}))
+	grpcServer := grpc.NewServer(
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      *maxConnAge,
+			MaxConnectionAgeGrace: *maxConnAgeGrace,
+		}),
+		// Server span per Predict call, continuing the frontend's trace. Health
+		// checks are left out: the probes hit them every few seconds per pod and
+		// would bury the real requests.
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))),
+	)
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 	hs.SetServingStatus("liveness", healthpb.HealthCheckResponse_SERVING)
@@ -352,6 +394,12 @@ func main() {
 	go warmUp(mlClient, hs)
 	if err := grpcServer.Serve(lis); err != nil {
 		logging.Fatal("failed to serve", "error", err)
+	}
+	// Serve returns after the drain: flush the spans still buffered for export.
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := shutdownTracing(flushCtx); err != nil {
+		slog.Warn("tracing flush failed", "error", err)
 	}
 	slog.Info("worker stopped")
 }

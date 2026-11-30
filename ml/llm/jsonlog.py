@@ -17,6 +17,11 @@ import logging
 import sys
 from datetime import datetime
 
+try:
+    from opentelemetry import trace as _trace
+except ImportError:  # tracing not installed: logs simply have no trace_id
+    _trace = None
+
 # Attributes every LogRecord has; anything else on a record came from `extra=`.
 _STANDARD = set(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
@@ -40,6 +45,13 @@ class JSONFormatter(logging.Formatter):
             "service": self.service,
             "logger": record.name,
         }
+        # trace_id/span_id of the span current where the log call ran (the same
+        # fields the Go services add), so a log line leads to its trace in Jaeger.
+        if _trace is not None:
+            sc = _trace.get_current_span().get_span_context()
+            if sc.is_valid:
+                out["trace_id"] = format(sc.trace_id, "032x")
+                out["span_id"] = format(sc.span_id, "016x")
         for key, value in vars(record).items():
             if key not in _STANDARD and not key.startswith("_"):
                 out[key] = value
