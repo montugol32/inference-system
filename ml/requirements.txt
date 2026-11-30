@@ -1,6 +1,13 @@
 # LLM Inference
 llama-cpp-python==0.2.90
 
-# gRPC
-grpcio==1.62.0
-grpcio-tools==1.62.0
+# gRPC. 1.86 (not 1.62) because OpenTelemetry's exporter needs protobuf >= 5, and
+# grpcio-tools 1.62 pins protobuf < 5. After changing these, regenerate the Python
+# stubs (`make proto`) so their protobuf gencode matches the runtime.
+grpcio==1.86.0
+grpcio-tools==1.86.0
+
+# Tracing (Phase 7.2). OTLP over HTTP: the gRPC exporter would pin its own grpcio.
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-http==1.45.2
