@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 7 is done, so two documents never
 describe the same system.
 **Written:** 2026-11-29
-**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 next.
+**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 next.
 **Where:** laptop + the kind cluster. Phase 7 needs no GPU and no Colab units; the
 kind deployment runs the llama.cpp backend.
 
@@ -208,7 +208,7 @@ bumped in `k8s/overlays/local`.
 - **Seen in passing, for 7.4:** 6 requests split 4/2 between the two pods under
   `round_robin`.
 
-### 7.2 — Tracing with OpenTelemetry + Jaeger
+### 7.2 — Tracing with OpenTelemetry + Jaeger — ✅ DONE 2026-12-01
 - Jaeger Deployment + Service in namespace `observability`; OTel SDK in the three
   services; `otelgrpc` handlers; the manual spans from §4.2; `trace_id` in the 7.1 logs.
 - **Done when:**
@@ -222,6 +222,48 @@ bumped in `k8s/overlays/local`.
   ≈ 0. At `-c 8` with 2 pods, each worker has ~3 waiting, so `queue.wait` ≈ 3× the
   generation time. The trace shows what `worker_queue_wait_seconds` only shows in
   aggregate.
+- **Step 0, done first as its own commit:** the ML image moved to `grpcio`/`grpcio-tools`
+  1.86 and protobuf 7. OTel's Python exporter needs protobuf ≥ 5, which `grpcio-tools`
+  1.62 ruled out. The Python stubs were regenerated; they now need `grpcio>=1.86` at
+  runtime, so Colab regenerates them anyway. Verified alone: same throughput, cancel
+  and SIGTERM behaviour.
+- **Versions:**
+  - Go: otel v1.40.0 / otelgrpc v0.65.0, the newest built for Go 1.24 and grpc v1.78.
+    (v0.72 needs Go 1.26 and grpc v1.83.)
+  - Python: OTel 1.45.2, OTLP/HTTP exporter.
+  - Jaeger 2.23.0. Its query API for scripts is `/api/v3/traces`, returning OTLP
+    JSON; the old `/api/traces` is gone.
+- **Built:**
+  - `internal/tracing` (no-op unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; TraceContext
+    propagator; flush on exit);
+  - `otelgrpc` handlers with health checks filtered out;
+  - worker spans: `queue.wait` (created at dequeue with the enqueue time as its start)
+    and `worker.process`;
+  - Python: a hand-extracted `traceparent` → `InferBatch` server span, then
+    `model.lock_wait` and `model.generate`; vLLM gets `model.generate` per prompt;
+  - `trace_id`/`span_id` in both languages' JSON logs;
+  - `k8s/observability/jaeger.yaml`, plus overlay patches `tracing-frontend.yaml` and
+    `tracing-pair.yaml` with the endpoints.
+- **Result (kind, v0.7.1):**
+  - **All 26 requests traced** (1 single + 24 load + 1 cancel). 25 span frontend →
+    worker → ML; the 26th was cancelled in the worker queue and correctly never
+    reached ML. Each trace's `trace_id` appears in the logs of every service it
+    touched.
+  - **Root span vs client:** 16.3s vs 16.4s.
+  - **Cancels:** status ERROR (`code 2`) on the frontend, worker (`worker.process`,
+    the `InferBatch` client span) and ML (`caller cancelled`).
+  - **Under load (`-n 24 -c 8`):** `queue.wait` was a median 41% of each request's
+    time, and up to 100% for those cancelled in the queue.
+- **What the traces caught: a slow pod plus round-robin.**
+  - Pod `59hf2` was cold and generated 128 tokens in **55.9s** (the other pod: 9–12s).
+    Round-robin kept feeding it, so its requests waited **54–70s** in its queue, and
+    3 hit the client's 70s timeout. Meanwhile the fast pod was often idle.
+  - That is 7.4's scenario, found on its own. The HPA also added a 3rd pod mid-run;
+    the final cancel request landed on it, cold, before its first token.
+- **Clock caveat (this WSL machine):** Python span durations sometimes read ~1s longer
+  than their Go parents. The wall clock steps forward periodically. Go's span ends are
+  start + monotonic elapsed time; Python uses plain wall time. Not a code bug, and not
+  expected on a normal host.
 
 ### 7.3 — Grafana dashboard
 - Grafana Helm release in `monitoring`; datasources and dashboard provisioned from the

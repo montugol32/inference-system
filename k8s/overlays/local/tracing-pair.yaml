@@ -1,0 +1,23 @@
+# Tracing (Phase 7.2): send spans to Jaeger (k8s/observability/jaeger.yaml).
+# The worker (Go) uses OTLP/gRPC on 4317; the ML service (Python) uses OTLP/HTTP
+# on 4318, because the Python gRPC exporter would pin its own grpcio.
+# env lists merge by name, so the worker's existing POD_NAME entry is kept.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-pair
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: ml-service
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger.observability:4318
+      containers:
+        - name: worker
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger.observability:4317
+            - name: OTEL_EXPORTER_OTLP_INSECURE
+              value: "true"

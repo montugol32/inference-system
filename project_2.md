@@ -266,7 +266,7 @@ inference-system/
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (all v0.7.0)
+│   │   ├── kustomization.yaml      # image tags (all v0.7.1)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
 │   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
 │   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
@@ -408,6 +408,34 @@ Notes:
 - **Timestamps:** Go writes nanoseconds and trims trailing zeros; Python writes
   microseconds. So don't order lines from different services by the time string.
 - **vLLM's own log lines stay plain text;** the service's own lines are JSON.
+
+### 4.0b Tracing (all services, Phase 7.2)
+
+OpenTelemetry in all three services, exported to Jaeger
+(`k8s/observability/jaeger.yaml`, namespace `observability`, in-memory). Tracing is
+**off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set**; in kind the overlay patches set it:
+OTLP/gRPC on 4317 for the Go services, OTLP/HTTP on 4318 for Python.
+
+```
+frontend  Predict (server, tagged request_id)
+frontend    Predict (client) ─ traceparent header ─▶
+worker        Predict (server)
+worker          queue.wait            enqueue → dequeue
+worker          worker.process        processor, tokens
+worker            InferBatch (client) ─ traceparent ─▶
+ml                  InferBatch (server)
+ml                    model.lock_wait (llama.cpp) │ model.generate (tokens, cancelled; vLLM: ttft_ms)
+```
+
+- **UI:** `kubectl -n observability port-forward svc/jaeger 16686:16686`, then
+  http://localhost:16686. Search by service, or by tag `request_id=<id>`. Every JSON log
+  line logged within a request carries `trace_id`.
+- **Script access:** `GET /api/v3/traces?query.service_name=frontend&query.start_time_min=…`
+  returns OTLP JSON.
+- **Gotchas:**
+  - the TraceContext propagator must be set, or each service starts its own trace;
+  - spans are flushed on exit, after draining;
+  - health-check RPCs are filtered out.
 
 ### 4.4 Python ML Service (`ml/ml_service.py`)
 
@@ -718,13 +746,14 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
-docker build -t inference-worker:v0.7.0   -f cmd/worker/Dockerfile .
-docker build -t inference-frontend:v0.7.0 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.7.0       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.7.0 inference-frontend:v0.7.0 inference-ml:v0.7.0; do
+docker build -t inference-worker:v0.7.1   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.7.1 -f cmd/frontend/Dockerfile .
+docker build -t inference-ml:v0.7.1       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
+for img in inference-worker:v0.7.1 inference-frontend:v0.7.1 inference-ml:v0.7.1; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
+kubectl apply -f k8s/observability/jaeger.yaml   # tracing backend (Phase 7.2)
 kubectl apply -k k8s/overlays/local    # Kustomize: base + kind-specific overlay
 kubectl get pods -o wide                               # one inference-pair pod per node
 
@@ -1409,7 +1438,7 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 - vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
-- Grafana dashboards, tracing (Phase 7.2–7.3)
+- Grafana dashboards (Phase 7.3)
 - Streaming responses
 - Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
 
@@ -1417,7 +1446,7 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 7.2: OpenTelemetry tracing into Jaeger (7.1 JSON logs ✅)
+1. Phase 7.3: Grafana dashboard (7.1 JSON logs ✅, 7.2 tracing ✅)
    — see PHASE7_PLAN.md
 Later: M4–M5, vLLM on Kubernetes with a GPU (needs a rented GPU VM)
 ```

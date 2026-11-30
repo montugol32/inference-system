@@ -32,9 +32,9 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is COMPLETE.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker v0.7.0 + ML v0.7.0 as a native sidecar, spread across
+  Deployment (worker v0.7.1 + ML v0.7.1 as a native sidecar, spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
-  frontend v0.7.0 behind NodePort 30080 → host 18080, HPA `inference-pair`
+  frontend v0.7.1 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
   releases `prometheus` and `prometheus-adapter`. Load balancing, warm-up
   gating, scale-up discovery, autoscaling, clean pod shutdown (~5s) and
