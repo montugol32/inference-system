@@ -266,7 +266,7 @@ inference-system/
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (ml v0.6.0, worker v0.5.4, frontend v0.5.2)
+│   │   ├── kustomization.yaml      # image tags (all v0.7.0)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
 │   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
 │   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
@@ -379,6 +379,35 @@ inference-system/
 is no dynamic batcher and no `--max-batch-size` / `--max-wait-ms` flag — see §9.8.
 
 ---
+
+### 4.0 Logging (all services, Phase 7.1)
+
+Every service writes one JSON object per line to stdout, in the same shape: `time`,
+`level` (`INFO`/`WARN`/`ERROR`), `msg`, `service` (`frontend` | `worker` | `ml`), plus
+named fields. Go uses `log/slog` via `internal/logging`; Python uses
+`ml/llm/jsonlog.py` (a stdlib `logging.Formatter`; fields are passed with `extra=`).
+
+**Shared field names**, so one filter works across services:
+- `request_id`: the frontend's id; the ML service gets it as `batch_id` and logs it as
+  `request_id`;
+- `worker_id`, `peer`, `code`, `error`, `attempt`;
+- `queue_depth`, `queue_wait_ms`, `inference_ms`, `total_ms`;
+- `tokens`, `generate_ms`, plus `lock_wait_ms` (llama.cpp) or `ttft_ms` (vLLM).
+
+Following one request across all pods:
+
+```bash
+ID=<request_id from the client or the frontend log>
+{ kubectl logs deploy/frontend; for p in $(kubectl get pods -l app=inference-pair -o name); do
+    kubectl logs $p -c worker; kubectl logs $p -c ml-service; done; } \
+  | jq -c --arg id "$ID" 'select(.request_id==$id) | {service, msg, queue_wait_ms, tokens, total_ms}'
+```
+
+Notes:
+- **Prompt text is not logged,** only its length (`input_chars`).
+- **Timestamps:** Go writes nanoseconds and trims trailing zeros; Python writes
+  microseconds. So don't order lines from different services by the time string.
+- **vLLM's own log lines stay plain text;** the service's own lines are JSON.
 
 ### 4.4 Python ML Service (`ml/ml_service.py`)
 
@@ -689,10 +718,10 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
-docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
-docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.6.0       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.6.0; do
+docker build -t inference-worker:v0.7.0   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.7.0 -f cmd/frontend/Dockerfile .
+docker build -t inference-ml:v0.7.0       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
+for img in inference-worker:v0.7.0 inference-frontend:v0.7.0 inference-ml:v0.7.0; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -1380,7 +1409,7 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 - vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
 - Router service (no model-aware selection)
 - API Gateway (no auth, no rate limiting)
-- Grafana dashboards, tracing, structured JSON logging
+- Grafana dashboards, tracing (Phase 7.2–7.3)
 - Streaming responses
 - Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
 
@@ -1388,7 +1417,7 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 7.1: structured JSON logs in frontend, worker and ML service
+1. Phase 7.2: OpenTelemetry tracing into Jaeger (7.1 JSON logs ✅)
    — see PHASE7_PLAN.md
 Later: M4–M5, vLLM on Kubernetes with a GPU (needs a rented GPU VM)
 ```

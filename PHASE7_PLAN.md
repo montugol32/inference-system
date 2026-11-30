@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 7 is done, so two documents never
 describe the same system.
 **Written:** 2026-11-29
-**Status:** 📋 Planned. Nothing built yet.
+**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 next.
 **Where:** laptop + the kind cluster. Phase 7 needs no GPU and no Colab units; the
 kind deployment runs the llama.cpp backend.
 
@@ -178,7 +178,7 @@ Each milestone has a prediction, written before the run, and a done check. New i
 tags: `inference-frontend:v0.7.x`, `inference-worker:v0.7.x`, `inference-ml:v0.7.x`,
 bumped in `k8s/overlays/local`.
 
-### 7.1 — Structured JSON logs (no new infrastructure)
+### 7.1 — Structured JSON logs (no new infrastructure) — ✅ DONE 2026-11-30
 - `slog` JSON in the frontend and worker; JSON formatter in the ML service; `print()`
   → `logger`.
 - `request_id` on every line that handles a request; `service` on every line.
@@ -186,6 +186,27 @@ bumped in `k8s/overlays/local`.
   "<id>")'`, shows one request's path in order: frontend received → worker enqueued →
   processor picked → ML received → ML done → worker done → frontend done.
 - **Prediction:** no behaviour change. Log volume rises a little (JSON is longer).
+- **Result (images v0.7.0 on kind):**
+  - All 88 lines from the frontend, both workers and both ML containers are valid JSON.
+  - One request (`…233227.656`) reads end to end: frontend received → worker received,
+    enqueued, picked up (`queue_wait_ms` 0) → ML generated 128 tokens in 7058ms →
+    worker completed (7062ms) → frontend completed (7075ms).
+  - Locally, a request cancelled at 1.5s showed every side of the cancel: frontend
+    `request failed` (Canceled), worker `inference failed`, ML `generation cancelled`
+    after 25 tokens.
+- **Built:**
+  - `internal/logging` (`slog` JSON setup, `Fatal`) and `ml/llm/jsonlog.py`;
+  - the field names in `project_2.md` §4.0.
+- **Changed along the way:**
+  - the worker no longer logs prompt text, only its length;
+  - fixed a latent crash in the worker's warm-up log (it indexed `Result[0]` on an
+    empty result);
+  - the "processor started" lines are gone (64 of them with vLLM settings).
+- **Changed messages:** `frontend listening` (was `Frontend listing on port`) and
+  `warmup done, marking ready` (was `[warmup] done`). The Colab helpers from Phase 6
+  matched the old text.
+- **Seen in passing, for 7.4:** 6 requests split 4/2 between the two pods under
+  `round_robin`.
 
 ### 7.2 — Tracing with OpenTelemetry + Jaeger
 - Jaeger Deployment + Service in namespace `observability`; OTel SDK in the three

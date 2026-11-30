@@ -189,10 +189,10 @@ Service.
 kind create cluster --config k8s/kind-cluster.yaml
 
 # kind nodes cannot see host images: build with a version tag, then load
-docker build -t inference-worker:v0.5.4   -f cmd/worker/Dockerfile .
-docker build -t inference-frontend:v0.5.2 -f cmd/frontend/Dockerfile .
-docker build -t inference-ml:v0.6.0       -f ml/Dockerfile .
-for img in inference-worker:v0.5.4 inference-frontend:v0.5.2 inference-ml:v0.6.0; do
+docker build -t inference-worker:v0.7.0   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.7.0 -f cmd/frontend/Dockerfile .
+docker build -t inference-ml:v0.7.0       -f ml/Dockerfile .
+for img in inference-worker:v0.7.0 inference-frontend:v0.7.0 inference-ml:v0.7.0; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
