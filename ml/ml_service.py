@@ -7,6 +7,11 @@ import time
 
 import grpc
 
+# JSON logging is set up before the llm modules are imported, so that anything
+# they log at import time (e.g. llama-cpp missing) is JSON too.
+from llm import jsonlog
+jsonlog.setup("ml")
+
 import proto.ml_service.ml_service_pb2 as ml_service_pb2
 import proto.ml_service.ml_service_pb2_grpc as ml_service_pb2_grpc
 
@@ -17,10 +22,6 @@ from llm.inference_engine import LLMInferenceEngine, LLMConfig, BackendType
 # terminationGracePeriodSeconds (90s) after the worker's own drain (up to 60s).
 STOP_GRACE_S = 10
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
 
 class MLService(ml_service_pb2_grpc.MLServiceServicer):
@@ -31,8 +32,7 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
         self.n_threads = args.threads if self.backend is BackendType.LLAMA_CPP else 0
         self.n_gpu_layer = args.gpu_layer if self.backend is BackendType.LLAMA_CPP else 0
 
-        logger.info(f"Initializing ML service (backend={self.backend.value})")
-        logger.info(f" Model: {args.model}")
+        logger.info("initializing", extra={"backend": self.backend.value, "model": args.model})
 
         self.engine = None   # llama.cpp
         self.vllm = None     # vLLM
@@ -48,8 +48,6 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             )
             self.warmup_sizes = [int(s) for s in args.vllm_warmup_sizes.split(",") if s.strip()]
         else:
-            logger.info(f"Thread: {args.threads}")
-            logger.info(f" GPU layers: {args.gpu_layer}")
             config = LLMConfig(
                 model_path=args.model,
                 backend=BackendType.LLAMA_CPP,
@@ -60,7 +58,8 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             )
             self.engine = LLMInferenceEngine(config)
 
-        logger.info(f"ML service ready: {self.model_name}")
+        logger.info("model ready", extra={"model": self.model_name, "backend": self.backend.value,
+                                          "threads": self.n_threads, "gpu_layers": self.n_gpu_layer})
 
     async def Health(self, request, context):
         return ml_service_pb2.HealthResponse(
@@ -77,7 +76,9 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
         promts = request.prompts
         batch_id = request.batch_id or "unknow"
 
-        logger.info(f"Batch {batch_id}:Received {len(promts)} promts")
+        # batch_id is the frontend's request id (the worker passes it through), so
+        # it is logged as request_id: the same field the Go services use.
+        logger.info("request received", extra={"request_id": batch_id, "prompts": len(promts)})
         max_token = request.max_tokens if request.max_tokens>0 else None
         temperature = request.temperature if request.temperature >0 else None
         top_p = request.top_p if request.top_p >0 else None
@@ -102,10 +103,10 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             )
             for result in inference_result
         ]
-        self._log_results(inference_result, len(promts))
+        self._log_results(inference_result, batch_id)
 
         batch_time = int((time.time() - batch_start) * 1000)
-        logger.info(f"Batch {batch_id}: Complated in {batch_time}ms")
+        logger.info("request completed", extra={"request_id": batch_id, "total_ms": batch_time})
 
         return ml_service_pb2.InferBatchResponse(
             result=results,
@@ -132,41 +133,44 @@ class MLService(ml_service_pb2_grpc.MLServiceServicer):
             # still log how far the generation got once the thread stops.
             return await asyncio.shield(work)
         except asyncio.CancelledError:
-            logger.warning(f"Batch {batch_id}: caller gone, stopping generation")
+            logger.warning("caller gone, stopping generation", extra={"request_id": batch_id})
             stop.set()
 
             def _log_when_done(f):
                 if not f.cancelled():  # cancelled only by asyncio.run's exit cleanup
-                    self._log_results(f.result(), len(promts))
+                    self._log_results(f.result(), batch_id)
 
             work.add_done_callback(_log_when_done)
             raise
 
-    def _log_results(self, inference_result, n):
+    def _log_results(self, inference_result, batch_id):
+        n = len(inference_result)
         for i, result in enumerate(inference_result):
-            if result.error == "cancelled":
-                # Not a fault: the caller left. tokens/time show how far generation
-                # got before it stopped (0 tokens = cancelled before the first token).
-                logger.warning(
-                    f"[{i+1}/{n}] Cancelled after {result.tokens_generated} tokens "
-                    f"in {result.time_ms}ms (waited {result.wait_ms}ms for model lock)"
-                )
-            elif result.error:
-                logger.error(f"[{i+1}/{n}] Error:{result.error}")
-            elif self.backend is BackendType.VLLM:
-                logger.info(
-                    f"[{i+1}/{n}] {result.tokens_generated} tokens in {result.time_ms}ms "
-                    f"({result.token_per_second:.1f} tok/s, first token after {result.ttft_ms}ms)"
-                )
+            fields = {
+                "request_id": batch_id,
+                "prompt_index": i,
+                "prompts": n,
+                "tokens": result.tokens_generated,
+                "generate_ms": result.time_ms,
+            }
+            if self.backend is BackendType.VLLM:
+                fields["ttft_ms"] = result.ttft_ms          # vLLM: time to first token
             else:
-                logger.info(
-                    f"[{i+1}/{n}] {result.tokens_generated} tokens in {result.time_ms}ms "
-                    f"({result.token_per_second:.1f} tok/s, waited {result.wait_ms}ms for model lock)"
-                )
+                fields["lock_wait_ms"] = result.wait_ms     # llama.cpp: waited for the model lock
+
+            if result.error == "cancelled":
+                # Not a fault: the caller left. tokens shows how far generation got
+                # before it stopped (0 = cancelled before the first token).
+                logger.warning("generation cancelled", extra=fields)
+            elif result.error:
+                logger.error("generation failed", extra={**fields, "error": result.error})
+            else:
+                fields["tok_per_s"] = round(result.token_per_second, 1)
+                logger.info("generation done", extra=fields)
 
     def shutdown(self):
         if self.vllm is not None:
-            logger.info("Shutting down vLLM engine")
+            logger.info("shutting down vLLM engine")
             self.vllm.shutdown()
 
     async def warmup(self):
@@ -190,8 +194,8 @@ async def serve(args):
     server.add_insecure_port(f'[::]:{args.port}')
     await server.start()
 
-    logger.info(f"ML service listening on port {args.port}")
-    logger.info("Ready to serve inference request from go worker")
+    # Scripts wait for this message ("ML service listening"); keep its wording.
+    logger.info("ML service listening", extra={"port": args.port, "backend": servicer.backend.value})
 
     # We run as PID 1 in the container, and Linux drops signals PID 1 has no
     # handler for — without this, SIGTERM is ignored and the kubelet waits out
@@ -203,7 +207,8 @@ async def serve(args):
     def _shutdown(sig: signal.Signals):
         if stop_tasks:
             return  # second signal while already stopping
-        logger.info(f"{sig.name} received — stopping (grace {STOP_GRACE_S}s)")
+        logger.info("shutdown: signal received, stopping",
+                    extra={"signal": sig.name, "grace_s": STOP_GRACE_S})
         stop_tasks.append(asyncio.create_task(server.stop(grace=STOP_GRACE_S)))
 
     for sig in (signal.SIGTERM, signal.SIGINT):

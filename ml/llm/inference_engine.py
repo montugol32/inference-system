@@ -1,6 +1,7 @@
 """
 LLM Inference Engine
 """
+import logging
 import threading
 import time
 from typing import Callable, List, Optional
@@ -12,7 +13,10 @@ try:
     LLAMA_CPP_AVAILABLE = True
 except ImportError:
     LLAMA_CPP_AVAILABLE = False
-    print("Warning :llama-cpp-python not installed")
+    # Expected on vLLM-only hosts (e.g. Colab); fatal only if llama_cpp is the backend.
+    logging.getLogger(__name__).warning("llama-cpp-python not installed")
+
+logger = logging.getLogger(__name__)
 
 class BackendType(Enum):
     LLAMA_CPP = "llama_cpp"
@@ -63,7 +67,7 @@ class LLMInferenceEngine:
         self._load_model()
     
     def _load_model(self):
-        print(f"Loading model with llama.cpp : {self.config.model_path}")
+        logger.info("loading model", extra={"model": self.config.model_path})
 
         self.model = Llama(
             model_path = self.config.model_path,
@@ -72,7 +76,7 @@ class LLMInferenceEngine:
             n_gpu_layers = self.config.n_gpu_layer,
             verbose = False
         )
-        print(f"Model loaded succussfully (threads={self.config.n_thread},gpu_layres={self.config.n_gpu_layer})")
+        logger.info("model loaded", extra={"threads": self.config.n_thread, "gpu_layers": self.config.n_gpu_layer})
 
     def generate(self, prompt: str, max_tokens: Optional[int] = None,
                  temperature: Optional[float] = None, top_p: Optional[float] = None,
@@ -143,8 +147,8 @@ class LLMInferenceEngine:
         results = []
         for i, prompt in enumerate(prompts):
             if should_stop is not None and should_stop():
-                print(f"Batch cancelled after {i}/{len(prompts)} prompts")
+                logger.info("batch cancelled", extra={"prompts_done": i, "prompts": len(prompts)})
                 break
-            print(f"Processing prompt {i+1}/{len(prompts)}")
+            logger.debug("processing prompt", extra={"prompt_index": i, "prompts": len(prompts)})
             results.append(self.generate(prompt, max_tokens, temperature, top_p, should_stop))
         return results

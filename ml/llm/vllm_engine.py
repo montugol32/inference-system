@@ -60,13 +60,11 @@ class VLLMEngine:
             max_model_len=max_model_len,
             disable_log_stats=True,         # no periodic throughput lines in the log
         )
-        logger.info(
-            f"Starting vLLM engine: {model} (dtype={dtype}, max_num_seqs={max_num_seqs}) "
-            "— the first start compiles kernels"
-        )
+        logger.info("starting vLLM engine (the first start compiles kernels)",
+                    extra={"model": model, "dtype": dtype, "max_num_seqs": max_num_seqs})
         start = time.time()
         self.engine = AsyncLLM.from_engine_args(engine_args)
-        logger.info(f"vLLM engine ready in {time.time() - start:.0f}s")
+        logger.info("vLLM engine ready", extra={"took_s": round(time.time() - start)})
 
     async def generate(
         self,
@@ -75,6 +73,7 @@ class VLLMEngine:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         request_id: str = "",
+        prompt_index: int = 0,
     ) -> InferenceResult:
         params = SamplingParams(
             max_tokens=max_tokens or self.default_max_tokens,
@@ -82,7 +81,7 @@ class VLLMEngine:
             top_p=top_p or self.default_top_p,
         )
 
-        rid = f"{request_id or 'req'}-{uuid.uuid4().hex[:8]}"
+        rid = f"{request_id or 'req'}-{prompt_index}-{uuid.uuid4().hex[:8]}"
 
         start = time.time()
         ttft_ms = 0
@@ -101,15 +100,15 @@ class VLLMEngine:
             # cancelled request can't keep a batch slot. Aborting an id vLLM has
             # already dropped is harmless.
             n = len(last.outputs[0].token_ids) if last else 0
-            logger.warning(
-                f"[vllm] {rid}: caller gone, aborted after {n} tokens "
-                f"in {int((time.time() - start) * 1000)}ms"
-            )
+            logger.warning("caller gone, aborted", extra={
+                "request_id": request_id, "prompt_index": prompt_index, "vllm_request_id": rid,
+                "tokens": n, "generate_ms": int((time.time() - start) * 1000)})
 
             try:
                 await self.engine.abort(rid)
             except Exception as abort_err:  # best effort; never mask the cancel
-                logger.warning(f"[vllm] {rid}: abort raised {abort_err!r}")
+                logger.warning("abort raised", extra={
+                    "request_id": request_id, "vllm_request_id": rid, "error": repr(abort_err)})
             raise
 
         except Exception as e:
@@ -137,7 +136,7 @@ class VLLMEngine:
         now, while the service isn't listening, not during a user's request."""
         sizes = sorted({s for s in sizes if 0 < s <= self.max_num_seqs})
         if not sizes:
-            logger.info("[vllm] warm-up skipped")
+            logger.info("warm-up skipped")
             return
         total = time.time()
         for n in sizes:
@@ -147,15 +146,13 @@ class VLLMEngine:
             results = await asyncio.gather(*(
                 self.generate(_warmup_prompt(i), max_tokens,
                               self.default_temperature, self.default_top_p,
-                              f"warmup-{n}-{i}")
+                              f"warmup-{n}", i)
                 for i in range(n)
             ))
             errors = sum(1 for r in results if r.error)
-            logger.info(
-                f"[vllm] warm-up: {n:>3} concurrent in {int((time.time() - start) * 1000)}ms"
-                + (f", {errors} errors" if errors else "")
-            )
-        logger.info(f"[vllm] warm-up done in {time.time() - total:.0f}s")
+            logger.info("warm-up batch done", extra={
+                "concurrent": n, "took_ms": int((time.time() - start) * 1000), "errors": errors})
+        logger.info("warm-up done", extra={"took_s": round(time.time() - total)})
 
     async def generate_batch(
         self,
@@ -169,7 +166,7 @@ class VLLMEngine:
         # each other and with every other RPC in flight. If the RPC is cancelled,
         # gather cancels each generate(), and each aborts its own request.
         return list(await asyncio.gather(*(
-            self.generate(p, max_tokens, temperature, top_p, f"{batch_id}-{i}")
+            self.generate(p, max_tokens, temperature, top_p, batch_id, i)
             for i, p in enumerate(prompts)
         )))
 
