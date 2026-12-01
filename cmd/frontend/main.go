@@ -21,6 +21,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	// Registers the least_request_experimental policy; without this import gRPC
+	// rejects a service config that names it.
+	_ "google.golang.org/grpc/balancer/leastrequest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/peer"
@@ -34,6 +37,14 @@ var (
 	maxAttempts  = flag.Int("max-attempts", 3, "Max attempts to send a request to a worker")
 	requestTO    = flag.Duration("request-timeout", 90*time.Second, "Overall deadline for a client request, across all retries")
 	drainTimeout = flag.Duration("drain-timeout", 30*time.Second, "Max time to drain in-flight requests on shutdown")
+	// How the frontend picks a worker for each call (Phase 7.4). round_robin takes
+	// turns and ignores load; least_request sends to the worker with fewer calls in
+	// flight from this frontend, i.e. its queue plus its running request.
+	lbPolicy = flag.String("lb-policy", "round_robin", "Load-balancing policy: round_robin | least_request")
+	// least_request samples this many workers at random, WITH replacement, and picks
+	// the least loaded. With 2 workers and the default of 2, half the picks sample
+	// the same worker twice and are effectively random; 10 makes that ~0.2%.
+	lbChoiceCount = flag.Int("lb-choice-count", 10, "least_request: workers sampled per pick (2-10)")
 )
 
 type Frontend struct {
@@ -117,15 +128,35 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 		"all %d attempts shed, last error: %v", *maxAttempts, lastErr)
 }
 
+// lbServiceConfig returns the gRPC service config selecting the load-balancing
+// policy for calls to the workers.
+func lbServiceConfig(policy string, choiceCount int) (string, error) {
+	switch policy {
+	case "round_robin":
+		return `{"loadBalancingConfig": [{"round_robin":{}}]}`, nil
+	case "least_request":
+		if choiceCount < 2 || choiceCount > 10 {
+			return "", fmt.Errorf("--lb-choice-count must be 2-10, got %d", choiceCount)
+		}
+		return fmt.Sprintf(`{"loadBalancingConfig": [{"least_request_experimental":{"choiceCount":%d}}]}`, choiceCount), nil
+	default:
+		return "", fmt.Errorf("unknown --lb-policy %q (want round_robin or least_request)", policy)
+	}
+}
+
 func main() {
 	flag.Parse()
 	logging.Setup("frontend")
+	serviceConfig, err := lbServiceConfig(*lbPolicy, *lbChoiceCount)
+	if err != nil {
+		logging.Fatal("invalid load-balancing flags", "error", err)
+	}
 	shutdownTracing := tracing.Setup(context.Background(), "frontend")
 
 	conn, err := grpc.NewClient(
 		*target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"round_robin":{}}]}`),
+		grpc.WithDefaultServiceConfig(serviceConfig),
 		grpc.WithIdleTimeout(0),
 		// A client span per call to a worker, and the traceparent header that makes
 		// the worker's spans children of ours.
@@ -157,7 +188,7 @@ func main() {
 	go handleShutdown(grpsServer, metricsSrv)
 
 	slog.Info("frontend listening", "port", *port, "metrics_port", *metricsPort,
-		"target", *target, "lb_policy", "round_robin", "max_attempts", *maxAttempts)
+		"target", *target, "lb_policy", *lbPolicy, "max_attempts", *maxAttempts)
 
 	if err := grpsServer.Serve(lis); err != nil {
 		logging.Fatal("failed to serve", "error", err)
