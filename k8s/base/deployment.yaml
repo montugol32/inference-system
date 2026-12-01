@@ -88,6 +88,12 @@ spec:
             - "1"
             - "--max-tokens"
             - "128"
+            # Discovery no longer depends on connections closing (the frontend polls
+            # DNS), so connections may live long. Short ones reset least_request's
+            # in-flight counters at every reconnect (Phase 7.4). 10m stays as a
+            # safety net that still rebalances very long-lived connections.
+            - "--max-conn-age"
+            - "10m"
           env:
             - name: POD_NAME
               valueFrom:

@@ -29,7 +29,10 @@ spec:
             - "--metrics-port"
             - "9100"
             - "--target"
-            - "dns:///inference-pair:50051"
+            # dnspoll: the frontend re-resolves the headless Service every 10s
+            # (--resolve-interval), so scaled-up pods get traffic without the
+            # workers having to close connections (Phase 7.4, project_2.md §9.24).
+            - "dnspoll:///inference-pair:50051"
           ports:
             - containerPort: 8080
             - containerPort: 9100

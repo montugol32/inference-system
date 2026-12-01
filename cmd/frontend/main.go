@@ -33,7 +33,7 @@ import (
 var (
 	port         = flag.Int("port", 8080, "Frontend server port")
 	metricsPort  = flag.Int("metrics-port", 9100, "HTTP port serving /metrics")
-	target       = flag.String("target", "dns:///localhost:50051", "gRPC target, e.g. dns:///inference-pair:50051")
+	target       = flag.String("target", "dns:///localhost:50051", "gRPC target. dnspoll:///inference-pair:50051 re-resolves on a timer (Kubernetes); dns:/// is grpc's resolver")
 	maxAttempts  = flag.Int("max-attempts", 3, "Max attempts to send a request to a worker")
 	requestTO    = flag.Duration("request-timeout", 90*time.Second, "Overall deadline for a client request, across all retries")
 	drainTimeout = flag.Duration("drain-timeout", 30*time.Second, "Max time to drain in-flight requests on shutdown")
@@ -45,6 +45,9 @@ var (
 	// the least loaded. With 2 workers and the default of 2, half the picks sample
 	// the same worker twice and are effectively random; 10 makes that ~0.2%.
 	lbChoiceCount = flag.Int("lb-choice-count", 10, "least_request: workers sampled per pick (2-10)")
+	// For dnspoll:/// targets: how often the worker name is re-resolved, i.e. how
+	// soon a scaled-up pod starts receiving traffic.
+	resolveInterval = flag.Duration("resolve-interval", 10*time.Second, "dnspoll targets: DNS re-resolution interval")
 )
 
 type Frontend struct {
@@ -157,6 +160,8 @@ func main() {
 		*target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(serviceConfig),
+		// Makes dnspoll:/// targets available to this client (see resolver.go).
+		grpc.WithResolvers(&dnsPollBuilder{interval: *resolveInterval}),
 		grpc.WithIdleTimeout(0),
 		// A client span per call to a worker, and the traceparent header that makes
 		// the worker's spans children of ours.

@@ -50,7 +50,11 @@ var (
 	// Forces clients to reconnect periodically, which makes them re-resolve DNS.
 	// Without it the frontend never discovers pods added by scale-up: gRPC only
 	// re-resolves when a connection breaks, and scaling up breaks nothing.
-	maxConnAge = flag.Duration("max-conn-age", 30*time.Second, "Close client connections after this age so clients re-resolve DNS and find new pods")
+	// In Kubernetes the frontend now finds new pods by polling DNS (dnspoll), and
+	// the manifests set 10m: short ages reset least_request's in-flight counters on
+	// every reconnect (Phase 7.4). 30s remains the default for clients using grpc's
+	// plain dns resolver, which only re-resolves when a connection closes.
+	maxConnAge = flag.Duration("max-conn-age", 30*time.Second, "Close client connections after this age; clients using grpc's dns resolver re-resolve then and find new pods")
 	// Requests already running on an expiring connection get this long to finish.
 	// Must exceed the frontend's --request-timeout (90s), or a slow request can be
 	// cut off mid-inference when its connection expires.
