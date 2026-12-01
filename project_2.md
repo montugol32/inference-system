@@ -266,7 +266,7 @@ inference-system/
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (all v0.7.1)
+│   │   ├── kustomization.yaml      # image tags (ml, worker v0.7.1; frontend v0.7.3)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
 │   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
 │   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
@@ -769,9 +769,9 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
 docker build -t inference-worker:v0.7.1   -f cmd/worker/Dockerfile .
-docker build -t inference-frontend:v0.7.1 -f cmd/frontend/Dockerfile .
+docker build -t inference-frontend:v0.7.3 -f cmd/frontend/Dockerfile .
 docker build -t inference-ml:v0.7.1       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.7.1 inference-frontend:v0.7.1 inference-ml:v0.7.1; do
+for img in inference-worker:v0.7.1 inference-frontend:v0.7.3 inference-ml:v0.7.1; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -1280,6 +1280,10 @@ Current settings:
 
 ### 9.20 Worker `MaxConnectionAge`: How the Frontend Finds New Pods
 
+> **Superseded in Phase 7.4 (§9.24):** the frontend now finds pods by polling DNS
+> itself (`dnspoll:///`, every 10s), and the manifests set `--max-conn-age 10m`. The
+> reasoning below is why the 30s workaround existed.
+
 gRPC's DNS resolver doesn't poll. It looks the name up again only when a connection
 breaks. Rollouts break connections (old pods die), so the frontend kept up with them.
 Scale-up breaks nothing, so a new pod was never discovered. Measured before the fix: a
@@ -1428,6 +1432,64 @@ by flag for batch-style workloads.
 **Caveats:** measured on a T4 with one small model. A different GPU or model moves the
 knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
+### 9.24 Load Balancing: Keep `round_robin`; Discover Pods by Polling DNS
+
+**Decided 2026-12-02** (Phase 7.4), from a measured comparison:
+- 2 pods, HPA pinned at 2;
+- one pod slowed by 2 CPU burners inside its ML container;
+- `bin/client -n 36 -c 6` per run, alternating C, D, C, D.
+
+| Run | Policy | Split (fast/slow) | Picks to the busier pod | p50 | p95 | Failures | Queue max (fast/slow) |
+|---|---|---|---|---|---|---|---|
+| A | round_robin, both healthy | 17/19 | — | 24.0s | 37.1s | 0 | 4/4 |
+| B | least_request, both healthy | 19/17 | — | 23.4s | 33.8s | 0 | 2/3 |
+| C1 | round_robin, slow pod | 18/18 | 17 of 36 | 19.1s | 63.4s | 0 | 3/5 |
+| D1 | least_request, slow pod | 24/12 | **0** of 36 | 27.5s | 69.2s | 0 | 2/2 |
+| C2 | round_robin, slow pod | 18/17 | 15 of 35 | 15.2s | 84.2s | 1 | 1/5 |
+| D2 | least_request, slow pod | 25/11 | **0** of 36 | 22.3s | 78.2s | 0 | 2/2 |
+
+Picks were reconstructed from the frontend's logs: for each request, the in-flight count
+on the chosen pod vs the other pod at that moment.
+
+**Decision: keep `round_robin` as the default.** The rule agreed before the runs was:
+adopt `least_request` if its p95 with a slow pod is ≥ 20% better. It was not: D averaged
+73.7s, C 73.8s.
+- **What `least_request` equalizes is the in-flight count, not latency.** It still sends
+  ~1/3 of the requests to the slow pod, and each of those takes 45–52s to generate.
+  With 36 requests, p95 is about the 2nd-slowest request, which is always a slow-pod
+  request. p50 got worse (≈25s vs ≈17s), because the fast pod carries more and its
+  requests queue behind each other.
+- **What it did deliver:** zero picks to the busier pod, both queues ≤ 2, no failures.
+  It costs nothing when pods are equal (B vs A). It stays available as `--lb-policy
+  least_request`.
+- **Cutting the tail needs avoiding a slow pod, not just balancing queues:**
+  latency-aware routing (e.g. peak-EWMA) or removing pods that are too slow (outlier
+  ejection). Not built. 7.5's circuit breaker handles *failing* pods; a merely *slow*
+  pod remains a known gap.
+- **Unexplained:** the slow pod's per-request time was ~2× longer in the D runs (45–52s)
+  than in the C runs (26–27s), with the same burners. Possibly the i7-1255U's mixed
+  performance and efficiency cores, with threads landing differently per run;
+  unverified.
+
+**Fixed on the way: worker discovery no longer depends on connections closing.** The
+first D run sent **12 of 36** picks to the busier pod, sometimes with 5 in flight there
+vs 0 on the other. The cause, in grpc-go v1.78 `leastrequest.go`:
+1. Workers closed every connection after ≤ 30s (§9.20).
+2. While a pod reconnects it isn't READY, and `least_request` deletes its in-flight
+   counter.
+3. The counter restarts at 0 when the pod returns, while its old requests are still
+   queued. So every ~30s a busy pod looked idle.
+
+The fix:
+- **`dnspoll:///`:** a small resolver in the frontend (`cmd/frontend/resolver.go`)
+  re-resolves the headless Service every `--resolve-interval` (10s). It pushes the pod
+  list only on change and keeps the last list on DNS errors.
+- **The manifests set `--max-conn-age 10m`.** The flag's default stays 30s, for plain
+  `dns:///` clients such as Docker Compose.
+- **Result:** after the fix, 0 of 72 `least_request` picks went to the busier pod. New
+  pods are found within ~10s, without forced reconnects; during the rollout, the
+  frontend's worker list tracked each pod replacement within 20s.
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1470,8 +1532,9 @@ knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 7.4: load-aware routing, round_robin vs least_request with one slow pod
-   (7.1 logs ✅, 7.2 tracing ✅, 7.3 dashboard ✅)
+1. Phase 7.5: failing pods leave rotation fast (circuit breaker in the worker's
+   health status + client-side health checking in the frontend)
+   (7.1 logs ✅, 7.2 tracing ✅, 7.3 dashboard ✅, 7.4 routing decided ✅)
    — see PHASE7_PLAN.md
 Later: M4–M5, vLLM on Kubernetes with a GPU (needs a rented GPU VM)
 ```

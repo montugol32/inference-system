@@ -34,7 +34,7 @@ A production-quality, containerized distributed ML inference system.
   `inference` exists (context `kind-inference`). Running: `inference-pair`
   Deployment (worker v0.7.1 + ML v0.7.1 as a native sidecar, spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
-  frontend v0.7.1 behind NodePort 30080 → host 18080, HPA `inference-pair`
+  frontend v0.7.3 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
   releases `prometheus`, `prometheus-adapter` and `grafana` (community chart
   14.7.0; dashboard from `k8s/monitoring/dashboards`). Namespace

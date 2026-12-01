@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 7 is done, so two documents never
 describe the same system.
 **Written:** 2026-11-29
-**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 ✅ (2026-12-01); 7.4 next.
+**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 ✅ (2026-12-01); 7.4 ✅ (2026-12-02, decided: keep round_robin); 7.5 next.
 **Where:** laptop + the kind cluster. Phase 7 needs no GPU and no Colab units; the
 kind deployment runs the llama.cpp backend.
 
@@ -313,7 +313,7 @@ bumped in `k8s/overlays/local`.
   the old REST API. Left for later: Grafana's preview `jaegerEnableGrpcEndpoint` flag
   plus exposing Jaeger's gRPC query port 16685.
 
-### 7.4 — Load-aware routing, measured
+### 7.4 — Load-aware routing, measured — ✅ DONE 2026-12-02
 - `--lb-policy` on the frontend (`round_robin` | `least_request`, and optionally
   `weighted_round_robin`); the slow-pod experiment from §4.4.
 - **Done when** the table (policy × p50, p95, requests per pod) is in `project_2.md` and
@@ -323,6 +323,33 @@ bumped in `k8s/overlays/local`.
   - with `least_request`, the fast pod takes clearly more than half (60–75%), and p95
     drops noticeably;
   - with both pods healthy, the two policies are within noise.
+- **Result: keep `round_robin`** (`project_2.md` §9.24, with the full table).
+  - **Predictions right:**
+    - round_robin split ~50/50 with p95 set by the slow pod;
+    - least_request sent 67–69% to the fast pod (24/12, 25/11);
+    - healthy pods were within noise (p95 33.8s vs 37.1s).
+  - **Prediction wrong: p95 did not drop.** 73.7s vs 73.8s, short of the agreed 20%.
+    `least_request` equalizes in-flight counts, not latency; ~1/3 of requests still go
+    to the slow pod, and those set p95.
+- **Found and fixed on the way:**
+  - Workers closing connections every 30s (§9.20) reset `least_request`'s in-flight
+    counters; the first D run sent 12 of 36 picks to the busier pod.
+  - Fix: a `dnspoll:///` resolver in the frontend (DNS polled every 10s) and
+    `--max-conn-age 10m` in the manifests. Afterwards, 0 of 72 picks went to the busier
+    pod.
+- **Built:**
+  - `--lb-policy` / `--lb-choice-count` (default 10: sampling is with replacement, so
+    the default of 2 picks blindly half the time with 2 pods);
+  - the `dnspoll` resolver, with 5 unit tests in total, including a fake-worker test
+    of both policies;
+  - images: frontend v0.7.3; worker and ML unchanged.
+- **Experiment mistakes, recorded:**
+  - **HPA pinning was undone by `kubectl apply -k`:** the first A run got a cold third
+    pod and was discarded. Pin after applying.
+  - **CPU burners started via `kubectl exec` held its output stream open,** so exec
+    never returned. Redirect their output to `/dev/null`.
+  - **The burners slowed both pods,** since kind nodes share the host CPU; the slowdown
+    varied 1.4–3.6× between runs.
 
 ### 7.5 — Failing pods leave rotation fast
 - The worker circuit breaker on health `""`; client-side health checking in the
