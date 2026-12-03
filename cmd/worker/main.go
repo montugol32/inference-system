@@ -39,6 +39,7 @@ type server struct {
 	mlClient mlpb.MLServiceClient
 	queue    *queue.BoundedQueue
 	metrics  *metrics.WorkerMetrics
+	breaker  *breaker
 }
 
 var (
@@ -73,6 +74,13 @@ var (
 	// tokens is ~30-50s per request while 128 is ~8-12s.
 	maxTokens    = flag.Int("max-tokens", 512, "Max tokens generated per request")
 	drainTimeout = flag.Duration("drain-timeout", 60*time.Second, "Max time to drain in-flight requests on shutdown")
+	// ML circuit breaker (Phase 7.5, breaker.go). A frozen model is detected by the
+	// probe in ~probe-interval * breaker-failures, instead of after that many
+	// --ml-timeout request failures (3 x 60s).
+	mlProbeInterval = flag.Duration("ml-probe-interval", 2*time.Second, "How often the ML service's Health is probed")
+	mlProbeTimeout  = flag.Duration("ml-probe-timeout", 1*time.Second, "Deadline for one ML Health probe")
+	breakerFailures = flag.Int("breaker-failures", 3, "Consecutive probe or request failures that open the ML breaker")
+	breakerCooldown = flag.Duration("breaker-cooldown", 10*time.Second, "Min time open when opened by request failures (Health still answering)")
 	// There are deliberately no --max-batch-size / --max-wait-ms flags. Batching
 	// belongs in the inference engine, not here: the paired ML service runs
 	// prompts one at a time behind a single model lock, so grouping requests on
@@ -134,6 +142,15 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 	log := slog.With("request_id", req.RequestId)
 	log.InfoContext(ctx, "request received", "input_chars", len(req.InputText))
 
+	// Breaker open: this pod's model is down. Unavailable makes the frontend retry
+	// the request on another worker. (Normally the frontend has already stopped
+	// picking this pod through client-side health checking.)
+	if s.breaker.IsOpen() {
+		s.metrics.Completed.WithLabelValues(metrics.OutcomeBreakerOpen).Inc()
+		log.WarnContext(ctx, "rejected, ML breaker open")
+		return nil, status.Error(codes.Unavailable, "ML service unavailable (breaker open)")
+	}
+
 	respCh := make(chan *queue.QueuedResponse, 1)
 
 	queuedReq := &queue.QueuedRequest{
@@ -185,7 +202,7 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 
 }
 
-func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.MLServiceClient, n int, m *metrics.WorkerMetrics) {
+func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.MLServiceClient, n int, m *metrics.WorkerMetrics, b *breaker) {
 	for i := 0; i < n; i++ {
 		id := i + 1
 		go func() {
@@ -195,7 +212,7 @@ func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.M
 					slog.Info("processor stopping", "processor", id, "reason", err.Error())
 					return
 				}
-				processRequest(req, mlClient, id, m)
+				processRequest(req, mlClient, id, m, b)
 			}
 		}()
 	}
@@ -204,7 +221,7 @@ func startProcessors(ctx context.Context, q *queue.BoundedQueue, mlClient mlpb.M
 // tracer names the worker's own spans (the gRPC ones come from otelgrpc).
 var tracer = otel.Tracer("github.com/montugol32/inference-system/cmd/worker")
 
-func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, processorID int, m *metrics.WorkerMetrics) {
+func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, processorID int, m *metrics.WorkerMetrics, b *breaker) {
 	queueWait := time.Since(req.EnqueuedAt)
 	queueWaitMs := queueWait.Milliseconds()
 	m.QueueWait.Observe(queueWait.Seconds())
@@ -235,6 +252,18 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 		return
 	}
 
+	// Queued while the breaker opened: fail fast so the frontend retries it on
+	// another worker, instead of letting it wait for a model that is down.
+	if b.IsOpen() {
+		m.Completed.WithLabelValues(metrics.OutcomeBreakerOpen).Inc()
+		span.SetStatus(otelcodes.Error, metrics.OutcomeBreakerOpen)
+		log.WarnContext(ctx, "failed fast, ML breaker open")
+		req.RespCh <- &queue.QueuedResponse{
+			Err: status.Error(codes.Unavailable, "ML service unavailable (breaker open)"),
+		}
+		return
+	}
+
 	m.ProcessorsBusy.Inc()
 	defer m.ProcessorsBusy.Dec()
 
@@ -242,6 +271,9 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 
 	mlCtx, mlCancel := context.WithTimeout(ctx, *mlTimeout)
 	defer mlCancel()
+	// If the breaker opens while this call is running (the model froze mid-call),
+	// cancel it now instead of waiting out --ml-timeout.
+	defer context.AfterFunc(b.OpenCtx(), mlCancel)()
 
 	mlResp, err := mlClient.InferBatch(mlCtx, &mlpb.InferBatchRequest{
 		Prompts:     []string{req.InputText},
@@ -254,20 +286,34 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 	inferDuration := time.Since(computeStart)
 
 	if err != nil {
-		// A caller that gave up mid-inference surfaces here as a cancelled RPC;
-		// count it as cancellation rather than a backend fault.
-		outcome := metrics.OutcomeInferError
-		if status.Code(err) == codes.Canceled || status.Code(err) == codes.DeadlineExceeded {
-			outcome = metrics.OutcomeCancelled
+		// Who ended the call decides what it means:
+		//   - the caller (its context is done): a cancellation, not a fault;
+		//   - the breaker opening mid-call: fail fast, the pod is leaving rotation;
+		//   - otherwise the ML service failed or hung past --ml-timeout: a fault that
+		//     counts toward the breaker.
+		// Faults and breaker cancels return Unavailable, which the frontend retries
+		// on another worker (before Phase 7.5 they returned Unknown: not retried).
+		outcome, code := metrics.OutcomeInferError, codes.Unavailable
+		switch {
+		case ctx.Err() != nil:
+			outcome, code = metrics.OutcomeCancelled, status.Code(err)
+		case b.IsOpen():
+			outcome = metrics.OutcomeBreakerOpen
+		case status.Code(err) == codes.DeadlineExceeded:
+			outcome = metrics.OutcomeMLTimeout
+			b.RequestResult(err)
+		default:
+			b.RequestResult(err)
 		}
 		m.Completed.WithLabelValues(outcome).Inc()
 		span.SetStatus(otelcodes.Error, outcome)
 		span.SetAttributes(attribute.Bool("cancelled", outcome == metrics.OutcomeCancelled))
 		log.ErrorContext(ctx, "inference failed", "outcome", outcome,
 			"code", status.Code(err).String(), "inference_ms", inferDuration.Milliseconds(), "error", err)
-		req.RespCh <- &queue.QueuedResponse{Err: fmt.Errorf("inference failed: %w", err)}
+		req.RespCh <- &queue.QueuedResponse{Err: status.Errorf(code, "inference failed: %v", err)}
 		return
 	}
+	b.RequestResult(nil)
 
 	if len(mlResp.Result) == 0 {
 		m.Completed.WithLabelValues(metrics.OutcomeEmptyResult).Inc()
@@ -303,7 +349,7 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 	}
 }
 
-func warmUp(mlClient mlpb.MLServiceClient, hs *health.Server) {
+func warmUp(mlClient mlpb.MLServiceClient, b *breaker) {
 	const timeout = 180 * time.Second
 	const retryDelay = 5 * time.Second
 	for attempt := 1; ; attempt++ {
@@ -326,7 +372,7 @@ func warmUp(mlClient mlpb.MLServiceClient, hs *health.Server) {
 			slog.Warn("warmup: model error", "attempt", attempt, "error", resp.Result[0].Error)
 		default:
 			slog.Info("warmup done, marking ready", "attempt", attempt, "took_ms", took.Milliseconds())
-			hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+			b.SetWarm() // SERVING, unless the breaker is open
 			return
 		}
 		time.Sleep(retryDelay)
@@ -356,9 +402,27 @@ func main() {
 	m.SetQueueDepthSource(q.Depth)
 	metricsSrv := metrics.Serve(fmt.Sprintf(":%d", *metricsPort), m.Registry())
 
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	hs.SetServingStatus("liveness", healthpb.HealthCheckResponse_SERVING)
+	// Health "" = warmed up AND breaker closed. After hs.Shutdown() the health
+	// server ignores updates, so the breaker can't flip a draining pod back.
+	b := newBreaker(*breakerFailures, *breakerCooldown,
+		func(s healthpb.HealthCheckResponse_ServingStatus) { hs.SetServingStatus("", s) }, m)
+
 	processorCtx, cancelProcessors := context.WithCancel(context.Background())
 	defer cancelProcessors()
-	startProcessors(processorCtx, q, mlClient, *numProcessors, m)
+	startProcessors(processorCtx, q, mlClient, *numProcessors, m, b)
+	go b.runProbes(processorCtx, *mlProbeInterval, *mlProbeTimeout, func(ctx context.Context) error {
+		resp, err := mlClient.Health(ctx, &mlpb.HealthRequest{})
+		if err != nil {
+			return err
+		}
+		if resp.Status != "healthy" || !resp.ModelLoaded {
+			return fmt.Errorf("ML service not ready: status=%s model_loaded=%v", resp.Status, resp.ModelLoaded)
+		}
+		return nil
+	})
 
 	//TCP listen
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
@@ -377,9 +441,6 @@ func main() {
 		grpc.StatsHandler(otelgrpc.NewServerHandler(
 			otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))),
 	)
-	hs := health.NewServer()
-	hs.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
-	hs.SetServingStatus("liveness", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(grpcServer, hs)
 
 	pb.RegisterInferenceServiceServer(grpcServer, &server{
@@ -387,6 +448,7 @@ func main() {
 		mlClient: mlClient,
 		queue:    q,
 		metrics:  m,
+		breaker:  b,
 	})
 
 	go handleShutdown(grpcServer, hs, cancelProcessors, metricsSrv, q)
@@ -395,7 +457,7 @@ func main() {
 		"ml_addr", *pythonMLAddr, "queue_capacity", *queueCap, "processors", *numProcessors,
 		"max_tokens", *maxTokens)
 
-	go warmUp(mlClient, hs)
+	go warmUp(mlClient, b)
 	if err := grpcServer.Serve(lis); err != nil {
 		logging.Fatal("failed to serve", "error", err)
 	}

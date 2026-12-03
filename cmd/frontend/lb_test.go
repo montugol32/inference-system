@@ -10,6 +10,8 @@ import (
 	pb "github.com/montugol32/inference-system/proto/inference"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/resolver/manual"
 )
@@ -130,5 +132,63 @@ func TestLBServiceConfigRejectsBadFlags(t *testing.T) {
 		if _, err := lbServiceConfig(tc.policy, tc.count); err == nil {
 			t.Errorf("lbServiceConfig(%q, %d): want error", tc.policy, tc.count)
 		}
+	}
+}
+
+// TestNotServingWorkerIsSkipped: with healthCheckConfig, a worker that reports
+// NOT_SERVING (e.g. its ML breaker opened) stops receiving calls, and gets them
+// again once it reports SERVING.
+func TestNotServingWorkerIsSkipped(t *testing.T) {
+	start := func(id string) (string, *health.Server) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := grpc.NewServer()
+		hs := health.NewServer() // "" is SERVING by default
+		healthpb.RegisterHealthServer(s, hs)
+		pb.RegisterInferenceServiceServer(s, &fakeWorker{id: id})
+		go s.Serve(lis)
+		t.Cleanup(s.Stop)
+		return lis.Addr().String(), hs
+	}
+	addrA, hsA := start("a")
+	addrB, _ := start("b")
+
+	for _, policy := range []string{"round_robin", "least_request"} {
+		cfg, _ := lbServiceConfig(policy, 10)
+		r := manual.NewBuilderWithScheme("test" + policy[:1])
+		r.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: addrA}, {Addr: addrB}}})
+		conn, err := grpc.NewClient(r.Scheme()+":///w", grpc.WithResolvers(r),
+			grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultServiceConfig(cfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := pb.NewInferenceServiceClient(conn)
+		count := func(n int) map[string]int {
+			got := map[string]int{}
+			for i := 0; i < n; i++ {
+				resp, err := client.Predict(context.Background(), &pb.PredictRequest{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got[resp.WorkerId]++
+			}
+			return got
+		}
+		count(4) // connect to both
+
+		hsA.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+		time.Sleep(100 * time.Millisecond) // the status change travels over the watch stream
+		if got := count(20); got["a"] != 0 {
+			t.Fatalf("%s: NOT_SERVING worker still got %d of 20 calls (%v)", policy, got["a"], got)
+		}
+
+		hsA.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		time.Sleep(100 * time.Millisecond)
+		if got := count(20); got["a"] == 0 {
+			t.Fatalf("%s: recovered worker got no calls (%v)", policy, got)
+		}
+		conn.Close()
 	}
 }

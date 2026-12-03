@@ -24,8 +24,10 @@ import (
 	// Registers the least_request_experimental policy; without this import gRPC
 	// rejects a service config that names it.
 	_ "google.golang.org/grpc/balancer/leastrequest"
+	// Registers client-side health checking (the healthCheckConfig below).
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	_ "google.golang.org/grpc/health"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
@@ -131,17 +133,22 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 		"all %d attempts shed, last error: %v", *maxAttempts, lastErr)
 }
 
-// lbServiceConfig returns the gRPC service config selecting the load-balancing
-// policy for calls to the workers.
+// lbServiceConfig returns the gRPC service config for calls to the workers: the
+// load-balancing policy, plus client-side health checking (Phase 7.5). With it,
+// gRPC watches each worker's grpc.health.v1 status for service "" over a stream
+// and skips workers that report NOT_SERVING, e.g. one whose ML breaker opened,
+// within milliseconds instead of waiting for Kubernetes readiness and DNS.
 func lbServiceConfig(policy string, choiceCount int) (string, error) {
+	const health = `"healthCheckConfig": {"serviceName": ""}`
 	switch policy {
 	case "round_robin":
-		return `{"loadBalancingConfig": [{"round_robin":{}}]}`, nil
+		return `{"loadBalancingConfig": [{"round_robin":{}}], ` + health + `}`, nil
 	case "least_request":
 		if choiceCount < 2 || choiceCount > 10 {
 			return "", fmt.Errorf("--lb-choice-count must be 2-10, got %d", choiceCount)
 		}
-		return fmt.Sprintf(`{"loadBalancingConfig": [{"least_request_experimental":{"choiceCount":%d}}]}`, choiceCount), nil
+		return fmt.Sprintf(`{"loadBalancingConfig": [{"least_request_experimental":{"choiceCount":%d}}], %s}`,
+			choiceCount, health), nil
 	default:
 		return "", fmt.Errorf("unknown --lb-policy %q (want round_robin or least_request)", policy)
 	}

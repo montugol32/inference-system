@@ -32,6 +32,11 @@ const (
 	OutcomeInferError  = "infer_error"
 	OutcomeModelError  = "model_error"
 	OutcomeEmptyResult = "empty_result"
+	// The worker's own --ml-timeout fired while the caller was still waiting: the
+	// ML service is stuck, not the caller impatient (Phase 7.5; was "cancelled").
+	OutcomeMLTimeout = "ml_timeout"
+	// Failed fast because the ML circuit breaker was open (Phase 7.5).
+	OutcomeBreakerOpen = "breaker_open"
 )
 
 func newRegistry() *prometheus.Registry {
@@ -55,6 +60,9 @@ type WorkerMetrics struct {
 	Completed      *prometheus.CounterVec
 	QueueWait      prometheus.Histogram
 	InferDuration  prometheus.Histogram
+	// ML circuit breaker (Phase 7.5): 1 while open, and transitions by target state.
+	BreakerOpen        prometheus.Gauge
+	BreakerTransitions *prometheus.CounterVec
 }
 
 func NewWorkerMetrics(workerID string) *WorkerMetrics {
@@ -102,12 +110,26 @@ func NewWorkerMetrics(workerID string) *WorkerMetrics {
 			Buckets:     inferBuckets,
 			ConstLabels: lbl,
 		}),
+		BreakerOpen: f.NewGauge(prometheus.GaugeOpts{
+			Name:        "worker_breaker_open",
+			Help:        "1 while the ML circuit breaker is open (the pod reports NOT_SERVING).",
+			ConstLabels: lbl,
+		}),
+		BreakerTransitions: f.NewCounterVec(prometheus.CounterOpts{
+			Name:        "worker_breaker_transitions_total",
+			Help:        "ML circuit breaker state changes, by the state entered.",
+			ConstLabels: lbl,
+		}, []string{"to"}),
 	}
 
 	// Pre-create outcome series so a scraper sees 0 rather than a missing series
 	// before the first failure of each kind happens.
-	for _, o := range []string{OutcomeOK, OutcomeCancelled, OutcomeInferError, OutcomeModelError, OutcomeEmptyResult} {
+	for _, o := range []string{OutcomeOK, OutcomeCancelled, OutcomeInferError, OutcomeModelError,
+		OutcomeEmptyResult, OutcomeMLTimeout, OutcomeBreakerOpen} {
 		m.Completed.WithLabelValues(o)
+	}
+	for _, to := range []string{"open", "closed"} {
+		m.BreakerTransitions.WithLabelValues(to)
 	}
 	return m
 }
