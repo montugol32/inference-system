@@ -32,9 +32,9 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is COMPLETE.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker v0.7.1 + ML v0.7.1 as a native sidecar, spread across
+  Deployment (worker v0.7.4 + ML v0.7.1 as a native sidecar, spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
-  frontend v0.7.3 behind NodePort 30080 → host 18080, HPA `inference-pair`
+  frontend v0.7.4 behind NodePort 30080 → host 18080, HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
   releases `prometheus`, `prometheus-adapter` and `grafana` (community chart
   14.7.0; dashboard from `k8s/monitoring/dashboards`). Namespace
@@ -50,18 +50,28 @@ A production-quality, containerized distributed ML inference system.
   `--max-num-seqs 64` → 2865 tok/s per T4 replica through the full chain. vLLM
   is Colab-only so far; kind still runs llama.cpp. `ml/bench_ml.py` benchmarks
   the ML service directly.
+- **Phase 7 (observability + routing) is COMPLETE** (2026-12-04). JSON logs with
+  `request_id`/`trace_id` in all services (§4.0); OTel tracing into Jaeger
+  (§4.0b); a Grafana dashboard provisioned from `k8s/monitoring/dashboards`
+  (§4.0c); the frontend finds workers by polling DNS (`dnspoll:///`, §9.24)
+  and keeps `round_robin` after measuring `least_request`; the worker has an ML
+  circuit breaker read by the frontend's client-side health checks (§4.0d,
+  §9.25). No separate router service (§9.26).
 - `project_2.md` is at v0.5.7 and reflects actual (not planned) state.
-  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.23.
+  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.26.
   `PHASE6_PLAN.md` holds the Phase 6 measurements and the deferred M4–M5 design.
 
 ## On the horizon (in order)
 
-1. **Phase 7** (`PHASE7_PLAN.md`): 7.1 JSON logs → 7.2 tracing (OTel + Jaeger)
-   → 7.3 Grafana → 7.4 load-aware routing in the frontend → 7.5 circuit breaker
-   via worker health + client-side health checking. No GPU needed. A separate
-   router service is postponed (plan §2).
-2. Later: deferred Phase 6 M4–M5 (vLLM on Kubernetes, rented GPU VM), then the
-   API gateway (Phase 8).
+1. **Next is the user's choice:** Phase 8 (API gateway: auth, rate limiting,
+   validation, TLS) or the deferred Phase 6 M4–M5 (vLLM on Kubernetes, rented
+   GPU VM). Small gaps left by Phase 7: `grpc.health.v1` in the ML service (so
+   liveness can restart a frozen model) and detecting a slow-but-working pod.
+2. **Experiment hygiene on kind** (learned in Phase 7): pin the HPA *after*
+   `kubectl apply -k` (apply resets it); start background processes via
+   `kubectl exec` with output redirected (or exec never returns); signal a
+   container's PID 1 from the kind node (`docker exec <node> kill -STOP <pid>`
+   via `crictl inspect`), not from inside the container.
 3. Generated `*.pb.go` are committed (a clean clone builds). After editing a
    `.proto`, run `make proto` and commit the result.
 4. Update `project_2.md` again at each milestone

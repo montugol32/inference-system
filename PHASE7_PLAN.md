@@ -4,7 +4,7 @@
 lands, and turn this file into a stub when Phase 7 is done, so two documents never
 describe the same system.
 **Written:** 2026-11-29
-**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 ✅ (2026-12-01); 7.4 ✅ (2026-12-02, decided: keep round_robin); 7.5 next.
+**Status:** 🔨 In progress. 7.1 ✅ (2026-11-30, images v0.7.0); 7.2 ✅ (2026-12-01, images v0.7.1); 7.3 ✅ (2026-12-01); 7.4 ✅ (2026-12-02, decided: keep round_robin); 7.5 ✅ (2026-12-04, images v0.7.4). **Phase 7 complete.**
 **Where:** laptop + the kind cluster. Phase 7 needs no GPU and no Colab units; the
 kind deployment runs the llama.cpp backend.
 
@@ -351,7 +351,7 @@ bumped in `k8s/overlays/local`.
   - **The burners slowed both pods,** since kind nodes share the host CPU; the slowdown
     varied 1.4–3.6× between runs.
 
-### 7.5 — Failing pods leave rotation fast
+### 7.5 — Failing pods leave rotation fast — ✅ DONE 2026-12-04
 - The worker circuit breaker on health `""`; client-side health checking in the
   frontend; the freeze/resume experiment from §4.5.
 - **Done when:** after one pod's ML is frozen, the frontend stops sending it new
@@ -364,6 +364,55 @@ bumped in `k8s/overlays/local`.
   - with it, removal takes about as long as 3 ML timeouts. So `--ml-timeout` (60s)
     dominates. Lowering it is likely the real lever, and the experiment will show
     whether that's worth changing.
+- **Both predictions were revised at review (2026-12-03) after reading the code:**
+  - **Readiness never fails for a frozen model.** It only asks the worker, and the ML
+    sidecar has just a TCP startup probe.
+  - **Request failures alone would take ~3 × 60s.** So the design added an **active
+    probe**: the ML `Health` RPC every 2s, with a 1s timeout.
+  - **A failed ML call reached the frontend as `Unknown`,** which isn't retried; it now
+    returns `Unavailable`.
+  - **An ML timeout was counted as `cancelled`;** it is now its own outcome,
+    `ml_timeout`.
+- **Built:** `cmd/worker/breaker.go`.
+  - **Inputs:** active probes, plus passive request failures (caller cancels don't
+    count). Three in a row of either opens it.
+  - **While open:** health `""` goes NOT_SERVING, requests fail fast with `Unavailable`,
+    and the in-flight ML call is cancelled through `context.AfterFunc`.
+  - **Closing:** on a successful probe, with a 10s cooldown when requests, not the
+    probe, opened it.
+  - **Health `""`** now means warmed up AND breaker closed.
+  - **Frontend:** `healthCheckConfig` plus a blank import of `grpc/health`.
+  - **Visibility:** metrics `worker_breaker_open` and
+    `worker_breaker_transitions_total`, and a dashboard panel "ML breaker open".
+  - **Tests:** 5 breaker unit tests with a fake clock; a frontend test where a
+    NOT_SERVING worker gets 0 of 20 calls under both policies and gets calls again
+    after recovery.
+  - **Locally (SIGSTOP):** the breaker opened ~6s after the freeze, the in-flight call
+    was cut at that moment, a new request failed in 0.21s, and the breaker closed
+    0.8s after SIGCONT.
+- **Result in kind** (freeze one pod's ML from the kind node with SIGSTOP, then
+  `-n 24 -c 4`):
+
+| | Before (no breaker) | After (breaker + client-side health) |
+|---|---|---|
+| Client failures | **12 of 24** (DeadlineExceeded) | **0 of 24** |
+| Requests sent to the frozen pod | ~half, for the whole run | **0** |
+| Load run duration | 5m 38s | **2m 8s** |
+| Breaker opened | — | ~6–8s after the freeze (3 missed 2s probes) |
+| Breaker closed after resume | — | within ~1s |
+| Frozen pod served again after resume | 18.0s | 20.4s (readiness 5s + endpoints + DNS poll ≤10s) |
+
+  - **Fault injection note:** Linux ignores signals sent to a container's PID 1 from
+    inside the container. So the runner sends SIGSTOP from the kind node: `docker exec
+    <node> kill -STOP <pid>`, with the PID found via `crictl inspect`.
+- **Known limits, recorded rather than built:**
+  - **A frozen ML container is taken out of rotation but never restarted.** A
+    liveness probe would need `grpc.health.v1` in the ML service; a TCP probe passes
+    even when the process is stopped.
+  - **Recovery runs through readiness and DNS** (~15–20s). Faster recovery would mean
+    readiness not following the breaker; rejected, because readiness should reflect
+    whether the pod can serve.
+  - **A merely slow pod is still not detected** (§9.24).
 
 ---
 

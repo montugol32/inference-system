@@ -266,7 +266,7 @@ inference-system/
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (ml, worker v0.7.1; frontend v0.7.3)
+│   │   ├── kustomization.yaml      # image tags (ml v0.7.1; worker, frontend v0.7.4)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
 │   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
 │   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
@@ -408,6 +408,25 @@ Notes:
 - **Timestamps:** Go writes nanoseconds and trims trailing zeros; Python writes
   microseconds. So don't order lines from different services by the time string.
 - **vLLM's own log lines stay plain text;** the service's own lines are JSON.
+
+### 4.0d ML Circuit Breaker (worker, Phase 7.5)
+
+The worker (`cmd/worker/breaker.go`) watches its ML sidecar:
+- **Active input:** `Health` every `--ml-probe-interval` (2s), with a
+  `--ml-probe-timeout` of 1s.
+- **Passive input:** failed ML requests. A caller cancelling doesn't count, and neither
+  does a per-prompt `model error`.
+- **`--breaker-failures` (3) consecutive failures of either kind open it:**
+  - health `""` → NOT_SERVING, so the frontend's client-side health checking skips the
+    pod at once, and readiness removes it from the Service;
+  - new and queued requests fail fast with `Unavailable`, which the frontend retries
+    on another worker;
+  - the in-flight ML call is cancelled.
+- **A successful probe closes it,** after a `--breaker-cooldown` (10s) when request
+  failures opened it, so it can't flap while `Health` keeps answering.
+- **Health `""` = warmed up AND breaker closed;** `"liveness"` is never touched.
+- **Visibility:** logs `breaker open` / `breaker closed`; metrics `worker_breaker_open`
+  and `worker_breaker_transitions_total`; the dashboard panel "ML breaker open".
 
 ### 4.0c Dashboard (Grafana, Phase 7.3)
 
@@ -768,10 +787,10 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
-docker build -t inference-worker:v0.7.1   -f cmd/worker/Dockerfile .
-docker build -t inference-frontend:v0.7.3 -f cmd/frontend/Dockerfile .
+docker build -t inference-worker:v0.7.4   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.7.4 -f cmd/frontend/Dockerfile .
 docker build -t inference-ml:v0.7.1       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.7.1 inference-frontend:v0.7.3 inference-ml:v0.7.1; do
+for img in inference-worker:v0.7.4 inference-frontend:v0.7.4 inference-ml:v0.7.1; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -945,8 +964,8 @@ the deferred M4–M5: [`PHASE6_PLAN.md`](PHASE6_PLAN.md).
 Defaults: worker `--processors 64`, ML `--max-num-seqs 64` (§9.23). The Kubernetes
 deployment still runs llama.cpp on kind; vLLM on Kubernetes is M4, in a later version.
 
-### 📋 Phase 7: Observability, then Load-Aware Routing
-Planned in [`PHASE7_PLAN.md`](PHASE7_PLAN.md) (2026-11-29). Observability first:
+### ✅ Phase 7: Observability, then Load-Aware Routing — COMPLETE (2026-12-04)
+Plan, every measurement and the reasoning: [`PHASE7_PLAN.md`](PHASE7_PLAN.md). Observability first:
 - **7.1** JSON logs with `request_id`/`trace_id`;
 - **7.2** OpenTelemetry tracing into Jaeger;
 - **7.3** a Grafana dashboard on the existing Prometheus.
@@ -957,7 +976,15 @@ Then routing, built into the frontend:
   client-side health checking.
 
 A separate router service is postponed: the frontend already discovers, balances and
-retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2).
+retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2, §9.26).
+
+| Milestone | Result |
+|---|---|
+| 7.1 JSON logs | every line in all 3 services is JSON; one request followed across pods by `request_id` (§4.0) |
+| 7.2 Tracing | OTel + Jaeger; 26 of 26 requests traced across 3 services; `trace_id` in the logs (§4.0b) |
+| 7.3 Dashboard | Grafana 13 on Prometheus, 12 panels provisioned from the repo (§4.0c) |
+| 7.4 Routing | keep `round_robin`; DNS-polling discovery (`dnspoll`) replaces the 30s-reconnect trick (§9.24) |
+| 7.5 Breaker | a frozen model: 12 of 24 failures → **0 of 24**; pod out of rotation in ~6–8s (§9.25) |
 
 ### 📋 Phase 8: API Gateway
 `cmd/gateway` — auth (API keys), rate limiting (token bucket), request validation, TLS termination.
@@ -1490,6 +1517,57 @@ The fix:
   pods are found within ~10s, without forced reconnects; during the rollout, the
   frontend's worker list tracked each pod replacement within 20s.
 
+
+### 9.25 Failing Pods: ML Circuit Breaker + Client-Side Health Checking
+
+**Decided 2026-12-04** (Phase 7.5). A pod whose model froze stayed in rotation for
+good. Its worker was fine, readiness only asks the worker, and the ML sidecar has just
+a TCP startup probe. Each request sent there hung 60s (`--ml-timeout`), then failed as
+`Unknown`, which isn't retried.
+
+**Chosen:**
+- **An active `Health` probe (2s) in the worker,** as well as counting failed requests.
+  Request failures alone need 3 × 60s to notice a freeze; the probe needs ~6s. `Health`
+  isn't fooled by a busy model: it stays ≤ 9ms during generation (Phase 6 M1).
+- **The breaker drives health `""`, which readiness also reads.** The ML service is a
+  pod-local sidecar, not a shared dependency, so failing readiness on it can't take
+  every pod out at once. The cost is slower recovery (~15–20s, through readiness and
+  DNS).
+- **Client-side health checking in the frontend,** so removal doesn't wait for
+  Kubernetes.
+- **Retryable errors:** ML failures return `Unavailable`; ML timeouts are their own
+  outcome.
+
+Measured on kind, by freezing one pod's ML with SIGSTOP from the kind node:
+
+| | Before (no breaker) | After (breaker + client-side health) |
+|---|---|---|
+| Client failures | **12 of 24** (DeadlineExceeded) | **0 of 24** |
+| Requests sent to the frozen pod | ~half, for the whole run | **0** |
+| Load run duration | 5m 38s | **2m 8s** |
+| Breaker opened | — | ~6–8s after the freeze (3 missed 2s probes) |
+| Breaker closed after resume | — | within ~1s |
+| Frozen pod served again after resume | 18.0s | 20.4s (readiness 5s + endpoints + DNS poll ≤10s) |
+
+**Not built:**
+- restarting a frozen ML container (needs `grpc.health.v1` in the ML service for a
+  liveness probe);
+- detecting a slow-but-working pod (§9.24).
+
+### 9.26 No Separate Router Service (for now)
+
+**Decided 2026-11-29, confirmed 2026-12-04** (Phase 7). `proto/router/router.proto`
+describes a router between a gateway and the workers. The frontend already does what
+that router would:
+- **discovery:** polling DNS (§9.24);
+- **balancing:** `round_robin` / `least_request`;
+- **retries:** shed and unavailable requests go to another worker;
+- **failure handling:** client-side health checks with the workers' breaker (§9.25).
+
+A separate service would add a network hop and duplicate that. What it would add that
+is genuinely new is model-aware routing, which only matters with two or more models.
+Revisit when a second model or a gateway (Phase 8) arrives; `router.proto` stays as the
+design.
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1532,24 +1610,26 @@ The fix:
 
 ### 10.3 Immediate Next Action
 ```
-1. Phase 7.5: failing pods leave rotation fast (circuit breaker in the worker's
-   health status + client-side health checking in the frontend)
-   (7.1 logs ✅, 7.2 tracing ✅, 7.3 dashboard ✅, 7.4 routing decided ✅)
-   — see PHASE7_PLAN.md
-Later: M4–M5, vLLM on Kubernetes with a GPU (needs a rented GPU VM)
+Phase 7 is complete. Choose the next step:
+1. Phase 8: API gateway (auth, rate limiting, request validation, TLS)
+2. M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
+3. Small gaps from Phase 7: grpc.health.v1 in the ML service (liveness restart of a
+   frozen model); detecting a slow-but-working pod
 ```
 
 ---
 
 ## Summary
 
-As of 2026-11-29, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-12-04, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
 backpressure, Prometheus metrics, graceful shutdown of every container, gRPC load
 balancing across pods, ordered pod startup and shutdown, warm-up-gated readiness,
 automatic discovery of scaled-up pods, autoscaling on queue depth, and cancellation of
 abandoned generations in place. A vLLM backend with continuous batching serves
-2865 tok/s per T4 replica through the full chain (Colab-verified).
+2865 tok/s per T4 replica through the full chain (Colab-verified). Every request is
+observable (JSON logs, traces in Jaeger, a Grafana dashboard), and a pod whose model
+fails leaves rotation in seconds.
 
 **Milestone log:**
 ```
@@ -1563,7 +1643,9 @@ abandoned generations in place. A vLLM backend with continuous batching serves
              cancellable generation, Kustomize base/overlays)
 ✅ Phase 6 — vLLM backend (grpc.aio server, AsyncLLM backend, warm-up, P = S = 64;
              2865 tok/s per T4 replica; M4–M5 deferred)
+✅ Phase 7 — Observability + routing (JSON logs, OTel tracing, Grafana, DNS-polling
+             discovery, round_robin kept after measurement, ML circuit breaker)
 ```
 
-Next: Phase 7 (observability, then load-aware routing) — see PHASE7_PLAN.md.
+Next: Phase 8 (API gateway) or the deferred Phase 6 M4–M5 — see §10.3.
 The dynamic batcher was evaluated and cancelled — see §9.8.

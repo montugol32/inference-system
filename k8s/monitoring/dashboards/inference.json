@@ -583,7 +583,7 @@
       "gridPos": {
         "x": 0,
         "y": 27,
-        "w": 16,
+        "w": 8,
         "h": 8
       },
       "fieldConfig": {
@@ -665,6 +665,58 @@
         }
       ],
       "id": 14
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "ML breaker open",
+      "description": "1 while a pod's ML circuit breaker is open (Phase 7.5): its model failed 3 health probes or 3 requests in a row, so the pod reports NOT_SERVING and the frontend skips it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 27,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "max": 1,
+          "decimals": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 30,
+            "showPoints": "never",
+            "lineInterpolation": "stepAfter"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (pod) (worker_breaker_open{pod=~\"inference-pair-.*\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ]
     }
   ],
   "templating": {
