@@ -6,9 +6,15 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/montugol32/inference-system/internal/metrics"
 	pb "github.com/montugol32/inference-system/proto/inference"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 )
@@ -16,6 +22,7 @@ import (
 type gateway struct {
 	client    pb.InferenceServiceClient
 	connState func() connectivity.State
+	metrics   *metrics.GatewayMetrics
 }
 
 type completionResponse struct {
@@ -33,7 +40,12 @@ type usage struct {
 
 func (g *gateway) routes() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/completions", g.completions)
+	// Only the API is traced; probes would flood Jaeger with one trace every few
+	// seconds. The span is a new root even if the client sent a traceparent
+	// header: a public client must not be able to join (or flood) our traces.
+	// Its trace context, if any, is kept as a link, not as the parent.
+	mux.Handle("POST /v1/completions", otelhttp.NewHandler(http.HandlerFunc(g.completions),
+		"POST /v1/completions", otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true })))
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /readyz", g.readyz)
 	return mux
@@ -45,6 +57,8 @@ func (g *gateway) completions(w http.ResponseWriter, r *http.Request) {
 	reqID := newRequestID()
 	w.Header().Set("X-Request-Id", reqID)
 	log := slog.With("request_id", reqID)
+	// Findable in Jaeger by request id (Tags: request_id=...), as in the frontend.
+	trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("request_id", reqID))
 
 	req, rerr := decodeRequest(w, r)
 	if rerr == nil {
@@ -55,6 +69,8 @@ func (g *gateway) completions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	log.InfoContext(r.Context(), "request rejected", "status", rerr.Status, "reason", rerr.Reason)
+	g.metrics.Rejected.WithLabelValues(rerr.Reason).Inc()
+	g.count(rerr.Status)
 	writeError(w, rerr.apiError(), reqID)
 }
 
@@ -73,11 +89,17 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, v *validReques
 		MaxTokens: v.MaxTokens,
 	})
 	elapsed := time.Since(start)
+	g.metrics.Latency.Observe(elapsed.Seconds())
 	if err != nil {
 
 		if r.Context().Err() != nil {
 			log.WarnContext(ctx, "client went away", "status", statusClientClosedRequest,
 				"total_ms", elapsed.Milliseconds())
+			g.count(statusClientClosedRequest)
+			// Nothing is written, so otelhttp would record a 200; say what happened.
+			span := trace.SpanFromContext(r.Context())
+			span.SetAttributes(attribute.Bool("cancelled", true))
+			span.SetStatus(otelcodes.Error, "client went away")
 			return
 		}
 		e := grpcError(err)
@@ -89,6 +111,7 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, v *validReques
 		log.Log(ctx, level, "request failed", "status", e.Status, "code", status.Code(err).String(),
 			"total_ms", elapsed.Milliseconds(), "error", err)
 		writeError(w, e, reqID)
+		g.count(e.Status)
 		return
 	}
 
@@ -100,8 +123,15 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, v *validReques
 		LatencyMs: elapsed.Milliseconds(),
 		WorkerID:  resp.WorkerId,
 	})
+	g.count(http.StatusOK)
+	trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int("tokens", int(resp.TokensGenerated)))
 	log.InfoContext(ctx, "request completed", "status", http.StatusOK, "total_ms", elapsed.Milliseconds(),
 		"tokens", resp.TokensGenerated, "worker_id", resp.WorkerId)
+}
+
+// count records a finished request by HTTP status (a bounded set of values).
+func (g *gateway) count(status int) {
+	g.metrics.Requests.WithLabelValues(strconv.Itoa(status)).Inc()
 }
 
 func healthz(w http.ResponseWriter, _ *http.Request) {

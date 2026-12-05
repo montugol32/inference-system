@@ -13,29 +13,49 @@ import (
 	"time"
 
 	"github.com/montugol32/inference-system/internal/logging"
+	"github.com/montugol32/inference-system/internal/metrics"
+	"github.com/montugol32/inference-system/internal/tracing"
 	pb "github.com/montugol32/inference-system/proto/inference"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
 var (
 	port         = flag.Int("port", 8443, "HTTP port of the public API")
+	metricsPort  = flag.Int("metrics-port", 9100, "HTTP port serving /metrics (kept off the public port)")
 	target       = flag.String("target", "dns:///localhost:8080", "gRPC target of the frontend (Kubernetes: dns:///frontend:8080)")
 	drainTimeout = flag.Duration("drain-timeout", 30*time.Second, "Max time to finish in-flight requests on shutdown")
 )
 
+// frontendDialOptions are the options for the connection to the frontend;
+// shared with the tests so they exercise the same tracing setup.
+func frontendDialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()), // TLS stops at the gateway (D6)
+		grpc.WithIdleTimeout(0),
+		// A client span per call, and the traceparent header that makes the
+		// frontend's server span a child of the gateway's.
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+	}
+}
+
 func main() {
 	flag.Parse()
 	logging.Setup("gateway")
+	shutdownTracing := tracing.Setup(context.Background(), "gateway")
 
-	conn, err := grpc.NewClient(*target, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithIdleTimeout(0))
+	conn, err := grpc.NewClient(*target, frontendDialOptions()...)
 	if err != nil {
 		logging.Fatal("failed to create frontend client", "target", *target, "error", err)
 	}
 
 	conn.Connect()
 
-	g := &gateway{client: pb.NewInferenceServiceClient(conn), connState: conn.GetState}
+	m := metrics.NewGatewayMetrics()
+	metricsSrv := metrics.Serve(fmt.Sprintf(":%d", *metricsPort), m.Registry())
+
+	g := &gateway{client: pb.NewInferenceServiceClient(conn), connState: conn.GetState, metrics: m}
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", *port),
@@ -67,11 +87,18 @@ func main() {
 		}
 	}()
 
-	slog.Info("gateway listening", "port", *port, "target", *target)
+	slog.Info("gateway listening", "port", *port, "metrics_port", *metricsPort, "target", *target)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		logging.Fatal("failed to serve", "error", err)
 	}
 	<-drained
 	_ = conn.Close()
+	metrics.Shutdown(metricsSrv)
+	// After the drain: flush the spans still buffered for export.
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := shutdownTracing(flushCtx); err != nil {
+		slog.Warn("tracing flush failed", "error", err)
+	}
 	slog.Info("gateway stopped")
 }

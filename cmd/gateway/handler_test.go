@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/montugol32/inference-system/internal/metrics"
 	pb "github.com/montugol32/inference-system/proto/inference"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -53,14 +53,14 @@ func newTestGateway(t *testing.T, f *fakeFrontend) *gateway {
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
-	conn, err := grpc.NewClient("passthrough:///bufnet",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///bufnet", append(frontendDialOptions(),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }))...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return &gateway{client: pb.NewInferenceServiceClient(conn), connState: conn.GetState}
+	return &gateway{client: pb.NewInferenceServiceClient(conn), connState: conn.GetState,
+		metrics: metrics.NewGatewayMetrics()}
 }
 
 func post(t *testing.T, g *gateway, ctx context.Context, body string) *httptest.ResponseRecorder {

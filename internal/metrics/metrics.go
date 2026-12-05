@@ -188,6 +188,44 @@ func NewFrontendMetrics() *FrontendMetrics {
 
 func (m *FrontendMetrics) Registry() *prometheus.Registry { return m.registry }
 
+// GatewayMetrics instruments the public API (Phase 8). Every label has a small,
+// fixed set of values: status is an HTTP code, reason one of the gateway's
+// rejection reasons. Never a message, a prompt or a request id: each distinct
+// label value is a new time series in Prometheus.
+type GatewayMetrics struct {
+	registry *prometheus.Registry
+
+	Requests *prometheus.CounterVec // by HTTP status, incl. 499 (client went away)
+	Rejected *prometheus.CounterVec // rejected at the edge, by reason
+	Latency  prometheus.Histogram   // forwarded requests only, any outcome
+}
+
+func NewGatewayMetrics() *GatewayMetrics {
+	reg := newRegistry()
+	f := promauto.With(reg)
+
+	return &GatewayMetrics{
+		registry: reg,
+		Requests: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_requests_total",
+			Help: "Completion requests, by HTTP status (499: the client went away).",
+		}, []string{"status"}),
+		Rejected: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_rejected_total",
+			Help: "Requests rejected at the edge before reaching the frontend, by reason.",
+		}, []string{"reason"}),
+		// Rejections are left out: they take microseconds and would drag the
+		// distribution toward zero, hiding the cost of real requests.
+		Latency: f.NewHistogram(prometheus.HistogramOpts{
+			Name:    "gateway_request_duration_seconds",
+			Help:    "Duration of requests forwarded to the frontend, as observed by the gateway.",
+			Buckets: e2eBuckets,
+		}),
+	}
+}
+
+func (m *GatewayMetrics) Registry() *prometheus.Registry { return m.registry }
+
 // Serve starts an HTTP server exposing reg at /metrics on addr. Failures are
 // logged rather than fatal: losing metrics must not take inference down.
 func Serve(addr string, reg *prometheus.Registry) *http.Server {
