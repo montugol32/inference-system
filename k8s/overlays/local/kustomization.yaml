@@ -10,13 +10,16 @@ images:
   - name: inference-ml
     newTag: v0.7.1
   - name: inference-worker
-    newTag: v0.7.4
+    newTag: v0.8.0
   - name: inference-frontend
-    newTag: v0.7.4
+    newTag: v0.7.4   # not rebuilt for Phase 8: passes max_tokens on as an unknown field
+  - name: inference-gateway
+    newTag: v0.8.0
 
 patches:
   - path: model-hostpath.yaml
-  - path: frontend-nodeport.yaml
+  - path: gateway-nodeport.yaml
   - path: hpa-max.yaml
   - path: tracing-frontend.yaml
+  - path: tracing-gateway.yaml
   - path: tracing-pair.yaml

@@ -7,4 +7,5 @@ resources:
   - deployment.yaml
   - service-worker.yaml
   - frontend.yaml
+  - gateway.yaml
   - hpa.yaml
