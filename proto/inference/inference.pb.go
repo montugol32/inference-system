@@ -27,6 +27,7 @@ type PredictRequest struct {
 	InputText     string                 `protobuf:"bytes,2,opt,name=input_text,json=inputText,proto3" json:"input_text,omitempty"`
 	TimeoutMs     int64                  `protobuf:"varint,3,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
 	ModelVersion  string                 `protobuf:"bytes,4,opt,name=model_version,json=modelVersion,proto3" json:"model_version,omitempty"`
+	MaxTokens     int32                  `protobuf:"varint,5,opt,name=max_tokens,json=maxTokens,proto3" json:"max_tokens,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -89,6 +90,13 @@ func (x *PredictRequest) GetModelVersion() string {
 	return ""
 }
 
+func (x *PredictRequest) GetMaxTokens() int32 {
+	if x != nil {
+		return x.MaxTokens
+	}
+	return 0
+}
+
 type PredictResponce struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	RequestId        string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -96,6 +104,7 @@ type PredictResponce struct {
 	LatencyMs        int64                  `protobuf:"varint,3,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
 	LatencyBreakdown *LatencyBreakdown      `protobuf:"bytes,4,opt,name=latency_breakdown,json=latencyBreakdown,proto3" json:"latency_breakdown,omitempty"`
 	WorkerId         string                 `protobuf:"bytes,5,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	TokensGenerated  int32                  `protobuf:"varint,6,opt,name=tokens_generated,json=tokensGenerated,proto3" json:"tokens_generated,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -163,6 +172,13 @@ func (x *PredictResponce) GetWorkerId() string {
 		return x.WorkerId
 	}
 	return ""
+}
+
+func (x *PredictResponce) GetTokensGenerated() int32 {
+	if x != nil {
+		return x.TokensGenerated
+	}
+	return 0
 }
 
 type LatencyBreakdown struct {
@@ -245,7 +261,7 @@ var File_proto_inference_inference_proto protoreflect.FileDescriptor
 
 const file_proto_inference_inference_proto_rawDesc = "" +
 	"\n" +
-	"\x1fproto/inference/inference.proto\x12\tinference\"\x92\x01\n" +
+	"\x1fproto/inference/inference.proto\x12\tinference\"\xb1\x01\n" +
 	"\x0ePredictRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1d\n" +
@@ -253,7 +269,9 @@ const file_proto_inference_inference_proto_rawDesc = "" +
 	"input_text\x18\x02 \x01(\tR\tinputText\x12\x1d\n" +
 	"\n" +
 	"timeout_ms\x18\x03 \x01(\x03R\ttimeoutMs\x12#\n" +
-	"\rmodel_version\x18\x04 \x01(\tR\fmodelVersion\"\xd7\x01\n" +
+	"\rmodel_version\x18\x04 \x01(\tR\fmodelVersion\x12\x1d\n" +
+	"\n" +
+	"max_tokens\x18\x05 \x01(\x05R\tmaxTokens\"\x82\x02\n" +
 	"\x0fPredictResponce\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1f\n" +
@@ -262,7 +280,8 @@ const file_proto_inference_inference_proto_rawDesc = "" +
 	"\n" +
 	"latency_ms\x18\x03 \x01(\x03R\tlatencyMs\x12H\n" +
 	"\x11latency_breakdown\x18\x04 \x01(\v2\x1b.inference.LatencyBreakdownR\x10latencyBreakdown\x12\x1b\n" +
-	"\tworker_id\x18\x05 \x01(\tR\bworkerId\"\xc7\x01\n" +
+	"\tworker_id\x18\x05 \x01(\tR\bworkerId\x12)\n" +
+	"\x10tokens_generated\x18\x06 \x01(\x05R\x0ftokensGenerated\"\xc7\x01\n" +
 	"\x10LatencyBreakdown\x12\"\n" +
 	"\rqueue_wait_ms\x18\x01 \x01(\x03R\vqueueWaitMs\x12%\n" +
 	"\x0epreproccess_ms\x18\x02 \x01(\x03R\rpreproccessMs\x12\"\n" +

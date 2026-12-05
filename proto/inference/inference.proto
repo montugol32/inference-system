@@ -13,6 +13,7 @@ message PredictRequest{
     string input_text = 2;
     int64 timeout_ms = 3;
     string model_version = 4;
+    int32 max_tokens = 5;
 }
 
 message PredictResponce{
@@ -21,6 +22,7 @@ message PredictResponce{
     int64 latency_ms = 3;
     LatencyBreakdown latency_breakdown = 4;
     string worker_id = 5;
+    int32 tokens_generated = 6;
 }
 
 message LatencyBreakdown{

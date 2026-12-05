@@ -10,6 +10,7 @@ type QueuedRequest struct {
 	Ctx        context.Context
 	InputText  string
 	RequestID  string
+	MaxTokens  int32
 	EnqueuedAt time.Time
 	RespCh     chan *QueuedResponse
 }

@@ -88,6 +88,17 @@ var (
 	// §9.8 in project_2.md.
 )
 
+// effectiveMaxTokens is what the worker asks the ML service for: the caller's
+// max_tokens, capped by --max-tokens. 0 (not set, e.g. an older client) or a
+// negative value means "use the flag".
+func effectiveMaxTokens(requested int32) int32 {
+	limit := int32(*maxTokens)
+	if requested <= 0 {
+		return limit
+	}
+	return min(requested, limit)
+}
+
 func connectToMLservice(addr string) mlpb.MLServiceClient {
 	slog.Info("connecting to ML service", "ml_addr", addr)
 
@@ -157,6 +168,7 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 		Ctx:        ctx,
 		InputText:  req.InputText,
 		RequestID:  req.RequestId,
+		MaxTokens:  req.MaxTokens,
 		EnqueuedAt: time.Now(),
 		RespCh:     respCh,
 	}
@@ -182,10 +194,11 @@ func (s *server) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Predi
 			"compute_ms", result.InferTimeMs, "total_ms", totalLatency)
 
 		return &pb.PredictResponce{
-			RequestId:  req.RequestId,
-			OutputText: result.OutputText,
-			LatencyMs:  totalLatency,
-			WorkerId:   s.workerID,
+			RequestId:       req.RequestId,
+			OutputText:      result.OutputText,
+			TokensGenerated: result.TokensGenerated,
+			LatencyMs:       totalLatency,
+			WorkerId:        s.workerID,
 			LatencyBreakdown: &pb.LatencyBreakdown{
 				QueueWaitMs:   result.QueueWaitMs,
 				PreproccessMs: 0,
@@ -277,7 +290,7 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 
 	mlResp, err := mlClient.InferBatch(mlCtx, &mlpb.InferBatchRequest{
 		Prompts:     []string{req.InputText},
-		MaxTokens:   int32(*maxTokens),
+		MaxTokens:   effectiveMaxTokens(req.MaxTokens),
 		Temperature: 0.7,
 		TopP:        0.9,
 		BatchId:     req.RequestID, // correlates Go request ID with Python logs
@@ -339,7 +352,8 @@ func processRequest(req *queue.QueuedRequest, mlClient mlpb.MLServiceClient, pro
 	m.InferDuration.Observe(inferDuration.Seconds())
 	m.Completed.WithLabelValues(metrics.OutcomeOK).Inc()
 	inferTimeMs := inferDuration.Milliseconds()
-	span.SetAttributes(attribute.Int("tokens", int(result.TokenGenerated)))
+	span.SetAttributes(attribute.Int("tokens", int(result.TokenGenerated)),
+		attribute.Int("max_tokens", int(effectiveMaxTokens(req.MaxTokens))))
 	log.InfoContext(ctx, "inference done", "tokens", result.TokenGenerated, "inference_ms", inferTimeMs)
 	req.RespCh <- &queue.QueuedResponse{
 		OutputText:      result.Text,
