@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-// Limits of the public API (PHASE8_PLAN.md §4).
+// Limits of the public API (project_2.md §4.8).
 const (
 	maxBodyBytes     = 64 << 10 // 64 KiB: a full 8000-char prompt is far below this
 	maxPromptChars   = 8000     // characters, not tokens: no tokenizer at the edge

@@ -8,7 +8,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// Per-key limits (Phase 8.3, D5): requests per minute (a token bucket) and
+// Per-key limits (Phase 8.3, project_2.md §9.28): requests per minute (a token bucket) and
 // generated tokens per UTC day, in this process's memory (N replicas would give
 // a key N× its limits; a restart resets them).
 //

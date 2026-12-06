@@ -2,7 +2,7 @@
 
 Every number here was measured on this project; none are vendor figures. The detailed
 method and reasoning for each is in the section of `project_2.md` or the phase plan
-named in the last column. Treat them as **this hardware, this model** results: re-run
+named in the last column (phase labels mark when a number was measured). Treat them as **this hardware, this model** results: re-run
 before reusing them elsewhere.
 
 ## Test environments
@@ -21,11 +21,11 @@ contention between pods.
 |---|---|---|---|
 | llama.cpp generation speed | ~19 tok/s per ML service | Laptop | `project_2.md` §4.4 |
 | One request through the Compose stack (default generation length) | ~5.6 s, almost all of it generation | Laptop, Docker Compose | `project_2.md` §2.5 |
-| Compose: 30 requests, 10 in flight, 3 CPU workers (2026-12-06) | 24 OK (p50 47.8 s, p95 64.2 s), 6 cancelled by the client's 70 s timeout while queued | Laptop, Docker Compose | `RELEASE_CHECKLIST.md` D5 |
-| Worker warm-up inference at startup | 27.6 s (Compose, cold) | Laptop | `RELEASE_CHECKLIST.md` D5 |
+| Compose: 30 requests, 10 in flight, 3 CPU workers (2026-12-06) | 24 OK (p50 47.8 s, p95 64.2 s), 6 cancelled by the client's 70 s timeout while queued | Laptop, Docker Compose | release check, 2026-12-06 |
+| Worker warm-up inference at startup | 27.6 s (Compose, cold) | Laptop | release check, 2026-12-06 |
 | Short request (1–16 tokens), warm model, through the gateway | 0.1–1.5 s | Laptop, kind | `project_2.md` §10.4 |
 | First request on a cold model | 26–54 s | Laptop, kind | `project_2.md` §10.4 (known issue 4) |
-| vLLM, straight to the ML service | 3145 tok/s at 64 in flight (90% of offline `LLM.generate`) | Colab T4 | `PHASE6_PLAN.md` M2 |
+| vLLM, straight to the ML service | 3145 tok/s at 64 in flight (90% of offline `LLM.generate`) | Colab T4 | Phase 6 M2 |
 | vLLM, full chain (frontend → worker → ML) | **2865 tok/s per replica** at `--processors 64 --max-num-seqs 64`, p50 5.03 s, p95 5.63 s, 128 tokens per request | Colab T4 | `project_2.md` §9.23 |
 
 **vLLM concurrency sweep** (full chain, 128 tokens per request, 2×P requests in flight):
@@ -48,13 +48,13 @@ on by people, and more throughput scales out with more replicas.
 
 | Measurement | Result | Method | Source |
 |---|---|---|---|
-| Gateway overhead per request | p50 **3.2 ms**, p95 6.4 ms (sequential); p50 3.4 ms, p95 15.8 ms (8 in flight) | gateway server span − frontend server span, 50 requests each | `PHASE8_PLAN.md` 8.1 |
-| TLS handshake | ~11 ms p50 (max 25 ms) per new connection; a reused connection costs ~1.6 ms per request | `curl` timings against `/healthz`, 30 runs | `PHASE8_PLAN.md` 8.4 |
-| API key revocation, no restart | 59–77 s (5 trials: 66, 77, 76, 59, 62 s) | revoke, then poll until 401 | `PHASE8_PLAN.md` 8.2 |
-| Adding an API key | 9–78 s (same trials) | add, then poll until accepted | `PHASE8_PLAN.md` 8.2 |
-| Request rate limit accuracy | burst 5, 6/min, 20 requests at once → exactly 5 × 200, 15 × 429 | concurrent `curl` | `PHASE8_PLAN.md` 8.3 |
-| Token quota accuracy | 200-token quota charged to exactly 200, then 429 | sequential requests | `PHASE8_PLAN.md` 8.3 |
-| Overload | 300 requests at once → 214 × 200, 86 × 503 `overloaded` with `Retry-After: 2` | concurrent `curl` | `PHASE8_PLAN.md` 8.1 |
+| Gateway overhead per request | p50 **3.2 ms**, p95 6.4 ms (sequential); p50 3.4 ms, p95 15.8 ms (8 in flight) | gateway server span − frontend server span, 50 requests each | Phase 8.1 |
+| TLS handshake | ~11 ms p50 (max 25 ms) per new connection; a reused connection costs ~1.6 ms per request | `curl` timings against `/healthz`, 30 runs | Phase 8.4 |
+| API key revocation, no restart | 59–77 s (5 trials: 66, 77, 76, 59, 62 s) | revoke, then poll until 401 | Phase 8.2 |
+| Adding an API key | 9–78 s (same trials) | add, then poll until accepted | Phase 8.2 |
+| Request rate limit accuracy | burst 5, 6/min, 20 requests at once → exactly 5 × 200, 15 × 429 | concurrent `curl` | Phase 8.3 |
+| Token quota accuracy | 200-token quota charged to exactly 200, then 429 | sequential requests | Phase 8.3 |
+| Overload | 300 requests at once → 214 × 200, 86 × 503 `overloaded` with `Retry-After: 2` | concurrent `curl` | Phase 8.1 |
 
 Key changes take about a minute because the kubelet rewrites a mounted Secret only at
 its periodic pod sync (1 min plus jitter); the gateway's 10 s re-read adds the rest.
@@ -87,4 +87,5 @@ its periodic pod sync (1 min plus jitter); the gateway's 10 s re-read adds the r
 - **Gateway, limits, TLS, revocation:** `scripts/integration-test.sh` against the kind
   deployment (about 5 minutes; 30 checks).
 - **Load through the frontend (Compose):** `./bin/client --addr localhost:8080 -n 200 -c 50`.
-- **vLLM:** the Colab notebook steps in `PHASE6_PLAN.md` (M2, M3).
+- **vLLM:** `ml/bench_ml.py` against the ML service, and the client against the full
+  chain, on a GPU machine (`--backend vllm`).

@@ -1,17 +1,14 @@
 # Distributed ML Inference System
 ## Current Project Documentation
 
-**Version:** 0.5.7  
-**Status:** Active Development  
-**Documentation Date:** 2026-11-28  
-**Goal:** Production-grade distributed ML inference system  
-**Current State:** Runs under Docker Compose and on a local 3-node kind cluster. Real LLM
-inference verified end-to-end in both. Phases 4 and 5 are complete. Phase 5 (Kubernetes)
-delivered: cluster, two-container Pod, Deployment, gRPC load balancing via a headless
-Service, startup ordering, warm-up-gated readiness and liveness, discovery of
-scaled-up pods, autoscaling on queue depth (Prometheus + prometheus-adapter + HPA),
-clean ML service shutdown, cancellable generation, and a Kustomize base/overlay layout.
-Next is Phase 6 (vLLM), planned in `PHASE6_PLAN.md`.
+**Version:** 0.8.0 (released 2026-12-06)  
+**Documentation Date:** 2026-12-06  
+**Current State:** Phases 0–8 complete. A public HTTPS/JSON gateway (API keys, per-key
+rate limits and token quotas, TLS) in front of a gRPC stack that runs on a local 3-node
+kind cluster or under Docker Compose, with real LLM inference end to end, a vLLM
+backend measured on a T4, and full observability. This file is the detailed record of
+what exists and why; [README.md](README.md) is the entry point and
+[BENCHMARKS.md](BENCHMARKS.md) holds the measurements.
 
 ---
 
@@ -67,7 +64,7 @@ Client (curl, any HTTP client)             Go test client (Compose: straight to 
 │   Gateway  :8443 HTTPS (metrics :9100)     │      │   Kubernetes only (Phase 8);
 │   - API key → request rate → validation    │      │   host port 18080 on kind
 │     → daily token quota (401/429/400)      │      │
-│   - TLS, request ids, D7 error mapping     │      │
+│   - TLS, request ids, error mapping §9.28  │      │
 │   - traces start here                      │      │
 └──────────────────┬─────────────────────────┘      │
                    │ gRPC Predict (plaintext, in-cluster)
@@ -174,7 +171,7 @@ ml-service sidecar starts
     (429), validates (400/413), reserves max_tokens from the key's daily quota (429),
     then calls the frontend's Predict with its own request id and timeout_ms as the
     deadline. After the answer it charges the real tokens_generated and maps errors
-    to HTTP statuses (D7).
+    to HTTP statuses (§9.28).
 1.  Client (or gateway) sends Predict(request_id, input_text, max_tokens) to frontend
 2.  Frontend wraps the call in ONE shared deadline (--request-timeout, 90s default)
 3.  Frontend calls Predict on its single gRPC client; round_robin picks the next
@@ -238,7 +235,7 @@ inference-system/
 │   │   ├── limits.go               # per-key request bucket + daily token quota (8.3)
 │   │   ├── tls.go                  # certificate from the Secret, reloaded (8.4)
 │   │   ├── validate.go             # body decoding and field validation (400/413)
-│   │   ├── errors.go               # gRPC code → HTTP status (D7), JSON error body
+│   │   ├── errors.go               # gRPC code → HTTP status (§9.28), JSON error body
 │   │   └── Dockerfile
 │   └── worker/
 │       ├── main.go                 # gRPC worker, wired to Python ML, real inference
@@ -315,7 +312,6 @@ inference-system/
 ├── Makefile
 ├── README.md                       # quick start, API, limitations
 ├── BENCHMARKS.md                   # every measured number, with environment and method
-├── project.md                      # original aspirational architecture doc
 └── project_2.md                    # this file — current reality doc
 ```
 
@@ -483,7 +479,7 @@ loaded through a ConfigMap by the chart's sidecar.
 - **Change the dashboard in the file**, then `kubectl apply -k k8s/monitoring/dashboards`;
   the sidecar reloads it. UI edits are lost on restart.
 - **Traces** are a link to the Jaeger UI. Grafana's Jaeger data source fails with 404
-  against Jaeger 2.23 (`PHASE7_PLAN.md` 7.3).
+  against Jaeger 2.23.
 - **Percentiles are bucket estimates:** a 68s p95 showed as ~83s between the 60s and
   90s buckets.
 
@@ -578,7 +574,7 @@ a T4, Triton compiles kernels on first use per shape, so without warm-up the fir
 batch of 8 waited ~6s for its first token. Fixed in M3: `--vllm-warmup-sizes` runs
 concurrent batches of 1–64 before the server listens. After that, the first token
 arrives in ≤107ms at every size, with no JIT warnings. With vLLM's and Triton's caches
-warm, startup is 40s; a cold start is ~140s (estimated). Details in `PHASE6_PLAN.md`
+warm, startup is 40s; a cold start is ~140s (estimated). Details in Phase 6
 (M3 step 1).
 
 **Shutdown (image v0.5.5):** SIGTERM and SIGINT call `server.stop(grace=10)`;
@@ -709,7 +705,7 @@ prometheus-adapter serves it through `custom.metrics.k8s.io` (§9.21). It counts
 
 ### 4.8 Gateway (`cmd/gateway`, Phase 8) and Router
 
-**Gateway — ✅ 8.1–8.4 built** (`PHASE8_PLAN.md`). The one public entry point: HTTPS/JSON
+**Gateway — ✅ 8.1–8.4 built** (design decisions: §9.28). The one public entry point: HTTPS/JSON
 in, plaintext gRPC to the frontend. Host port 18080 reaches it; the frontend is ClusterIP
 only. Every request is checked in this order: API key → request rate → validation →
 token quota → frontend.
@@ -1044,8 +1040,7 @@ vLLM is not (§8). Run instructions in §6.5.
 
 ### ✅ Phase 6: vLLM Backend — COMPLETE (M1–M3, 2026-11-29)
 
-Developed and measured on Google Colab (T4). Plan, every measurement, and the design for
-the deferred M4–M5: [`PHASE6_PLAN.md`](PHASE6_PLAN.md).
+Developed and measured on Google Colab (T4); numbers in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Milestone | Result |
 |---|---|
@@ -1058,7 +1053,7 @@ Defaults: worker `--processors 64`, ML `--max-num-seqs 64` (§9.23). The Kuberne
 deployment still runs llama.cpp on kind; vLLM on Kubernetes is M4, in a later version.
 
 ### ✅ Phase 7: Observability, then Load-Aware Routing — COMPLETE (2026-12-04)
-Plan, every measurement and the reasoning: [`PHASE7_PLAN.md`](PHASE7_PLAN.md). Observability first:
+Observability first:
 - **7.1** JSON logs with `request_id`/`trace_id`;
 - **7.2** OpenTelemetry tracing into Jaeger;
 - **7.3** a Grafana dashboard on the existing Prometheus.
@@ -1069,7 +1064,7 @@ Then routing, built into the frontend:
   client-side health checking.
 
 A separate router service is postponed: the frontend already discovers, balances and
-retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2, §9.26).
+retries, and model-aware routing needs a second model (§9.26).
 
 | Milestone | Result |
 |---|---|
@@ -1080,16 +1075,16 @@ retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2, §9
 | 7.5 Breaker | a frozen model: 12 of 24 failures → **0 of 24**; pod out of rotation in ~6–8s (§9.25) |
 
 ### ✅ Phase 8: API Gateway — COMPLETE (2026-12-06)
-Plan, measurements and reasoning: [`PHASE8_PLAN.md`](PHASE8_PLAN.md). A separate
-`cmd/gateway` in front of the frontend: HTTPS/JSON at the edge, gRPC inside (§4.8).
+A separate `cmd/gateway` in front of the frontend: HTTPS/JSON at the edge, gRPC inside
+(§4.8; decisions §9.28).
 
 | Milestone | Result |
 |---|---|
-| 8.1 Gateway skeleton | HTTP/JSON → frontend; validation, D7 error mapping, metrics, traces from the gateway; ~3 ms overhead at p50. Step 7 fixed 3 problems: `max_tokens` limit, frontend retry classification, readiness (§9.27) |
+| 8.1 Gateway skeleton | HTTP/JSON → frontend; validation, error mapping, metrics, traces from the gateway; ~3 ms overhead at p50. Step 7 fixed 3 problems: `max_tokens` limit, frontend retry classification, readiness (§9.27) |
 | 8.2 API keys | no / wrong key → 401; `key_id` in logs, spans, metrics; revocation without restart in **59–77 s** (5 trials, kubelet pod sync); a broken key file on the live gateway kept the old keys |
 | 8.3 Rate limits, token quotas | burst 5 + 6/min: 20 at once → **exactly 5 × 200, 15 × 429**; `tokens_per_day: 200` → charged to exactly 200, then 429 until UTC midnight; other keys unaffected |
 | 8.4 TLS | HTTPS only: `curl --cacert` 200 over TLS 1.3, plain HTTP → 400, untrusted client refused; handshake ~11 ms once per connection |
-| 8.5 Gateway API (optional) | ⏭️ skipped: not needed for the first release (`PHASE8_PLAN.md` 8.5) |
+| 8.5 Gateway API (optional) | ⏭️ skipped: not needed for the first release (§9.28) |
 
 ---
 
@@ -1108,7 +1103,7 @@ M2. ✅ VLLMBackend on AsyncLLM + --backend flag (Colab T4): 3145 tok/s at 64 in
 M3. ✅ warm-up (no JIT stalls) + full-chain sweep: 2865 tok/s at P = S = 64
 ```
 
-### Later version (deferred from Phase 6; design in PHASE6_PLAN.md)
+### Later version (deferred from Phase 6)
 ```
 M4. vLLM on Kubernetes with a GPU: overlays/gpu (rented VM), startupProbe for a
     ~140s cold start, cache volumes for TRITON_CACHE_DIR and ~/.cache/vllm
@@ -1559,7 +1554,7 @@ More throughput comes from more replicas, which scale linearly. 128/128 stays av
 by flag for batch-style workloads.
 
 **Caveats:** measured on a T4 with one small model. A different GPU or model moves the
-knee, so re-run the sweep (`PHASE6_PLAN.md` M3) before reusing these numbers.
+knee, so re-run the sweep before reusing these numbers.
 
 ### 9.24 Load Balancing: Keep `round_robin`; Discover Pods by Polling DNS
 
@@ -1694,6 +1689,49 @@ ignoring the model (§9.18). Frontend trouble stays visible as 503s in
 `/readyz`. API keys and the certificate need none: the gateway does not start without
 them, and a failed reload keeps the last good ones (8.2, 8.4).
 
+### 9.28 Gateway Design (Phase 8)
+
+**Decided 2026-12-04, refined while building 8.1–8.4.**
+
+1. **HTTP/JSON at the edge, gRPC inside.** Clients of an LLM service expect HTTP and
+   JSON; gRPC stays the internal protocol (typed contract, deadlines, HTTP/2). The API
+   is our own small one with OpenAI-style field names, deliberately *not*
+   "OpenAI-compatible": partial compatibility misleads clients.
+2. **A separate gateway service, not more code in the frontend.** The frontend is the
+   internal router; the gateway is the public edge (identity, limits, validation, TLS).
+   They change for different reasons. The cost is one in-cluster hop, ~2 ms. The
+   NodePort moved from the frontend to the gateway; the frontend is ClusterIP only.
+3. **Per-request limits are real:** `PredictRequest.max_tokens` (the worker uses
+   `min(request, --max-tokens)`) and `PredictResponce.tokens_generated` (for `usage` and
+   the token quota), as new field numbers. The gateway's `--max-tokens-limit` equals the
+   workers' `--max-tokens`, so the edge never accepts what a worker would silently cap.
+4. **API keys as SHA-256 hashes in a Secret, re-read without a restart.** Keys are 32
+   random bytes, so plain SHA-256 is enough (bcrypt protects low-entropy passwords) and
+   lookup by hash needs no constant-time compare. `scripts/api-keys.sh` applies the
+   Secret, not a Kustomize `secretGenerator`, whose hash suffix would restart the gateway
+   on every key change. Every key states its limits; no defaults. A failed reload keeps
+   the last good keys (and certificate) and logs once per distinct error.
+5. **Limits in memory, per key** (`golang.org/x/time/rate` bucket + tokens per UTC day).
+   The token quota *reserves* `max_tokens`, then settles to the real count:
+   check-then-charge lets concurrent requests overshoot. One gateway replica: N
+   replicas would give a key N× its limits (§10.5).
+6. **TLS terminated in the gateway** with a dev CA (`scripts/make-dev-certs.sh`); plain
+   gRPC inside the cluster. A Kubernetes Gateway API controller in front (8.5) was
+   skipped: it would add a controller, a proxy and third-party images, and move TLS out
+   of the gateway, for nothing the release needs.
+7. **Who is at fault decides the status:**
+
+| Situation | Frontend (gRPC) | Gateway returns |
+|---|---|---|
+| Invalid input | — | 400 / 413 `invalid_request` |
+| No, wrong or revoked key | — | 401 `unauthorized` |
+| This key over its rate or quota | — | 429 `rate_limited` / `quota_exceeded` + `Retry-After` |
+| Every worker shed the request | `ResourceExhausted` | 503 `overloaded` + `Retry-After: 2` (not 429: the client did nothing wrong) |
+| No worker reachable | `Unavailable` | 503 `unavailable` |
+| Deadline passed | `DeadlineExceeded` | 504 `timeout` |
+| Client went away | `Canceled` | logged as 499, nothing written |
+| Anything else | other | 500 `internal`, only the request id exposed |
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1731,9 +1769,9 @@ them, and a failed reload keeps the last good ones (8.2, 8.4).
   token quota; TLS at the edge with a reloadable certificate
 
 ### 10.2 What Is Not Yet Built
-- vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
+- vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred Phase 6 M4–M5)
 - Router service (no model-aware selection)
-- Shared (multi-replica) rate limits; the gateway runs 1 replica (D5)
+- Shared (multi-replica) rate limits; the gateway runs 1 replica (§9.28)
 - Kubernetes Gateway API in front of the gateway (8.5, skipped for the first release)
 - Streaming responses; OpenAI API compatibility; more than one model
 - OAuth/JWT and user accounts; mTLS between services; per-IP limits
@@ -1743,7 +1781,7 @@ them, and a failed reload keeps the last good ones (8.2, 8.4).
 
 ### 10.3 Immediate Next Action
 ```
-Phase 8 is complete (8.5 skipped). Release preparation: RELEASE_CHECKLIST.md.
+v0.8.0 is released (Phase 8 complete, 8.5 skipped). Next: open.
 Also open:
 - M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
 - Small gaps from Phase 7: grpc.health.v1 in the ML service (liveness restart of a

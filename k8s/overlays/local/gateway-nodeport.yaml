@@ -1,7 +1,7 @@
 # NodePort 30080 is mapped to host port 18080 by k8s/kind-cluster.yaml
 # (extraPortMappings), so clients reach the gateway at https://localhost:18080
 # (HTTPS only since Phase 8.4: curl --cacert secrets/tls/ca.crt).
-# The frontend is ClusterIP only since Phase 8 (D2).
+# The frontend is ClusterIP only since Phase 8.
 apiVersion: v1
 kind: Service
 metadata:

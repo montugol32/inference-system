@@ -39,7 +39,7 @@ var (
 // shared with the tests so they exercise the same tracing setup.
 func frontendDialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()), // TLS stops at the gateway (D6)
+		grpc.WithTransportCredentials(insecure.NewCredentials()), // TLS stops at the gateway
 		grpc.WithIdleTimeout(0),
 		// A client span per call, and the traceparent header that makes the
 		// frontend's server span a child of the gateway's.
@@ -118,7 +118,7 @@ func main() {
 	slog.Info("gateway listening (HTTPS)", "port", *port, "metrics_port", *metricsPort, "target", *target,
 		"max_tokens_limit", *maxTokensLimit, "api_keys", len(keys.current.Load().byHash),
 		"api_keys_file", *apiKeysFile)
-	// HTTPS only (D6); the certificate comes from TLSConfig.
+	// HTTPS only; the certificate comes from TLSConfig.
 	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		logging.Fatal("failed to serve", "error", err)
 	}

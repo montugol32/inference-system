@@ -2,7 +2,7 @@
 //
 // Every line is one JSON object with time, level, msg and service, plus the
 // fields a call adds. Field names are shared across services so one jq filter
-// follows a request end to end; see PHASE7_PLAN.md §4.1 for the list.
+// follows a request end to end; see project_2.md §4.0.
 package logging
 
 import (

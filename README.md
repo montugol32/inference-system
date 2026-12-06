@@ -254,8 +254,8 @@ WORKER_MAX_TOKENS=256 docker compose up       # generation length (compose defau
 1. The client sends `POST /v1/completions` over HTTPS to the gateway.
 2. The gateway checks, in order: the API key (401), the key's request rate (429), the
    input (400/413), and the key's daily token quota (429). Only then does it call the
-   frontend over gRPC, with `timeout_ms` as the deadline. It answers with the D7 error
-   mapping (`PHASE8_PLAN.md` §2) and charges the tokens actually generated.
+   frontend over gRPC, with `timeout_ms` as the deadline. It answers with the error
+   mapping (§9.28 of project_2.md) and charges the tokens actually generated.
 3. The frontend holds connections to every ready worker pod (found by polling DNS);
    gRPC `round_robin` picks one. One overall deadline covers all retries.
 4. The worker enqueues the request; if the queue is full it returns `ResourceExhausted`
@@ -392,7 +392,7 @@ The full list, with causes, is in §10 of [project_2.md](project_2.md).
 
 ## Deferred features
 
-vLLM on Kubernetes with a GPU (`PHASE6_PLAN.md` M4–M5) · Kubernetes Gateway API in front
+vLLM on Kubernetes with a GPU · Kubernetes Gateway API in front
 of the gateway (Phase 8.5, skipped) · shared multi-replica rate limits · streaming
 responses · a router service for model-aware routing (§9.26) · latency-aware routing or
 outlier ejection for slow pods · `grpc.health.v1` in the ML service · OAuth/JWT and user
@@ -404,7 +404,5 @@ accounts · mTLS between services.
 
 | File | Contents |
 |---|---|
-| [project_2.md](project_2.md) | The current system in detail: components, decisions (§9), known issues (§10). The source of truth |
+| [project_2.md](project_2.md) | The system in detail: components, design decisions (§9), progress by phase (§7), known issues and limitations (§10) |
 | [BENCHMARKS.md](BENCHMARKS.md) | Every measured number, with environment and method |
-| [PHASE6_PLAN.md](PHASE6_PLAN.md), [PHASE7_PLAN.md](PHASE7_PLAN.md), [PHASE8_PLAN.md](PHASE8_PLAN.md) | Plans, predictions and results of the vLLM, observability/routing and gateway phases |
-| [project.md](project.md) | The original target architecture (aspirational, not current) |

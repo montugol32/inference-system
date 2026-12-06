@@ -44,8 +44,8 @@ func (e *requestError) apiError() *apiError {
 	return &apiError{Status: e.Status, Type: "invalid_request", Message: e.Message}
 }
 
-// grpcError maps an error from the frontend to what the client sees (D7 in
-// PHASE8_PLAN.md): who is at fault decides the status. Overload and a missing
+// grpcError maps an error from the frontend to what the client sees (project_2.md
+// §9.28): who is at fault decides the status. Overload and a missing
 // worker are the server's problem (503), not the client's (429 is kept for a
 // key over its own limit, 8.3).
 func grpcError(err error) *apiError {

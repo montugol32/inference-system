@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// API keys (Phase 8.2, D4). The gateway never holds a plaintext key: keys.json,
+// API keys (Phase 8.2, project_2.md §9.28). The gateway never holds a plaintext key: keys.json,
 // from the Secret gateway-api-keys, lists each key's id, SHA-256 and limits
 // (required, no defaults):
 //

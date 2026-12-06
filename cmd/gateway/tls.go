@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// TLS at the edge (Phase 8.4, D6). The certificate comes from the Secret
+// TLS at the edge (Phase 8.4, project_2.md §9.28). The certificate comes from the Secret
 // gateway-tls and is re-read like the API keys, so a renewal needs no restart.
 // Only the public port is TLS; metrics and gRPC to the frontend stay plaintext
 // inside the cluster.

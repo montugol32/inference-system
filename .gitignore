@@ -65,8 +65,14 @@ logs/
 coverage.txt
 *.cover
 
-# Local-only docs
+# Local-only docs: working notes, phase plans and Claude Code context. The public
+# docs are README.md, BENCHMARKS.md and project_2.md.
 /project_combined.md
+/project.md
+/PHASE*_PLAN.md
+/ARCHITECTURE_PHASE4.md
+/RELEASE_CHECKLIST.md
+/claude.md
 # Local secrets (Phase 8): API key hashes and dev TLS certificates/keys.
 # Created by scripts/api-keys.sh and scripts/make-dev-certs.sh; never committed.
 /secrets/
