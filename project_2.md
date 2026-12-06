@@ -212,6 +212,12 @@ inference-system/
 │   ├── frontend/
 │   │   ├── main.go                 # DNS + gRPC round_robin frontend, shed-retry, 90s deadline
 │   │   └── Dockerfile
+│   ├── gateway/                    # Phase 8: the public HTTP/JSON entry point (§4.8)
+│   │   ├── main.go                 # HTTP server, timeouts, drain; gRPC client to the frontend
+│   │   ├── handler.go              # POST /v1/completions, /healthz, /readyz, request ids
+│   │   ├── validate.go             # body decoding and field validation (400/413)
+│   │   ├── errors.go               # gRPC code → HTTP status (D7), JSON error body
+│   │   └── Dockerfile
 │   └── worker/
 │       ├── main.go                 # gRPC worker, wired to Python ML, real inference
 │       └── Dockerfile
@@ -264,11 +270,13 @@ inference-system/
 │   │   │                           #   annotations; no replicas (HPA), no tags, no volumes
 │   │   ├── service-worker.yaml     # headless Service for the pairs (clusterIP: None)
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
+│   │   ├── gateway.yaml            # gateway Deployment (1 replica) + ClusterIP Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (ml v0.7.1; worker, frontend v0.7.4)
+│   │   ├── kustomization.yaml      # image tags (ml v0.7.1; worker, frontend v0.8.0; gateway v0.8.1)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
-│   │   ├── frontend-nodeport.yaml  # frontend Service → NodePort 30080
+│   │   ├── gateway-nodeport.yaml   # gateway Service → NodePort 30080 (frontend until Phase 8)
+│   │   ├── tracing-*.yaml          # OTEL_EXPORTER_OTLP_* for frontend, gateway, pairs
 │   │   └── hpa-max.yaml            # maxReplicas 3 (laptop memory)
 │   └── monitoring/
 │       ├── prometheus-values.yaml          # Helm values: server only, 15s scrape
@@ -668,13 +676,33 @@ prometheus-adapter serves it through `custom.metrics.k8s.io` (§9.21). It counts
 
 ---
 
-### 4.8 Router and Gateway
+### 4.8 Gateway (`cmd/gateway`, Phase 8) and Router
 
-**Status:** 📋 Planned — proto defined, no implementation yet
+**Gateway — ✅ 8.1 built** (validation, error mapping, observability; API keys, rate
+limits and TLS are 8.2–8.4, `PHASE8_PLAN.md`). The one public entry point: HTTP/JSON
+in, gRPC to the frontend. Host port 18080 reaches it; the frontend is ClusterIP only.
 
-- `proto/router/router.proto` exists
-- `cmd/router/` and `cmd/gateway/` do not exist yet
-- `internal/router/` directory exists but is empty
+```
+POST /v1/completions  {"model":"tinyllama","prompt":"...","max_tokens":64,"timeout_ms":60000}
+→ 200 {"id","model","text","usage":{"completion_tokens"},"latency_ms","worker_id"}
+```
+- **Validation at the edge:** one JSON object ≤ 64 KiB, no unknown fields; `model` =
+  `tinyllama`; prompt 1–8000 characters; `max_tokens` 1–`--max-tokens-limit` (128,
+  the workers' `--max-tokens`), default 128; `timeout_ms` 1000–90000, default 60000,
+  sent on as the gRPC deadline. Rejected requests never reach the frontend.
+- **Errors** (`{"error":{"type","message","request_id"}}`): 400/413 bad input; 503
+  `overloaded` + `Retry-After: 2` when every worker shed it; 503 `unavailable` when no
+  worker was reachable; 504 on `timeout_ms`; 500 with only the request id (the real
+  error is logged); a client that leaves is logged as 499, nothing written.
+- **Request ids** are always made by the gateway and returned as `X-Request-Id`.
+- **Observability:** `gateway_requests_total{status}`, `gateway_rejected_total{reason}`,
+  `gateway_request_duration_seconds` on `:9100` (not the public port). Traces start at
+  the gateway; a client's `traceparent` becomes a link, never the parent.
+- **Probes:** `/healthz` and `/readyz` both reflect only the gateway itself (§9.27).
+- **Cost:** ~3 ms per request at the median (p95 6–16 ms), against 0.8–4 s of generation.
+
+**Router — 📋 not built** (§9.26): `proto/router/router.proto` exists as the design;
+`internal/router/` is empty.
 
 ---
 
@@ -787,10 +815,11 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
-docker build -t inference-worker:v0.7.4   -f cmd/worker/Dockerfile .
-docker build -t inference-frontend:v0.7.4 -f cmd/frontend/Dockerfile .
+docker build -t inference-worker:v0.8.0   -f cmd/worker/Dockerfile .
+docker build -t inference-frontend:v0.8.0 -f cmd/frontend/Dockerfile .
+docker build -t inference-gateway:v0.8.1  -f cmd/gateway/Dockerfile .
 docker build -t inference-ml:v0.7.1       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.7.4 inference-frontend:v0.7.4 inference-ml:v0.7.1; do
+for img in inference-worker:v0.8.0 inference-frontend:v0.8.0 inference-gateway:v0.8.1 inference-ml:v0.7.1; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
@@ -798,7 +827,10 @@ kubectl apply -f k8s/observability/jaeger.yaml   # tracing backend (Phase 7.2)
 kubectl apply -k k8s/overlays/local    # Kustomize: base + kind-specific overlay
 kubectl get pods -o wide                               # one inference-pair pod per node
 
-./bin/client --addr localhost:18080 -n 4 -c 4          # expect ~2 requests per pod
+# Host port 18080 is the gateway (HTTP/JSON) since Phase 8; the gRPC client no longer
+# reaches the frontend from the host.
+curl -s localhost:18080/v1/completions \
+  -d '{"model":"tinyllama","prompt":"The capital of France is","max_tokens":8}'
 ```
 
 `--nodes` skips the control-plane: it is tainted `NoSchedule`, so no app pod ever runs
@@ -986,8 +1018,16 @@ retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2, §9
 | 7.4 Routing | keep `round_robin`; DNS-polling discovery (`dnspoll`) replaces the 30s-reconnect trick (§9.24) |
 | 7.5 Breaker | a frozen model: 12 of 24 failures → **0 of 24**; pod out of rotation in ~6–8s (§9.25) |
 
-### 📋 Phase 8: API Gateway
-`cmd/gateway` — auth (API keys), rate limiting (token bucket), request validation, TLS termination.
+### 🔄 Phase 8: API Gateway — 8.1 COMPLETE (2026-12-06)
+Plan, measurements and reasoning: [`PHASE8_PLAN.md`](PHASE8_PLAN.md). A separate
+`cmd/gateway` in front of the frontend: HTTP/JSON at the edge, gRPC inside (§4.8).
+
+| Milestone | Result |
+|---|---|
+| 8.1 Gateway skeleton | HTTP/JSON → frontend; validation, D7 error mapping, metrics, traces from the gateway; ~3 ms overhead at p50. Step 7 fixed 3 problems: `max_tokens` limit, frontend retry classification, readiness (§9.27) |
+| 8.2 API keys | 📋 next |
+| 8.3 Rate limits, token quotas | 📋 |
+| 8.4 TLS | 📋 |
 
 ---
 
@@ -1415,7 +1455,7 @@ is true only for kind on this laptop. Kustomize, built into `kubectl`, splits th
 |---|---|
 | Image tags (`images:` transformer) | kind loads specific tags; a cloud overlay points at a registry |
 | Model volume = `hostPath: /models` | backed by kind `extraMounts` (§9.16); cloud would use a PVC |
-| Frontend Service `type: NodePort`, `nodePort: 30080` | wired to kind's `extraPortMappings` → host 18080 |
+| Gateway Service `type: NodePort`, `nodePort: 30080` (the frontend's until Phase 8) | wired to kind's `extraPortMappings` → host 18080 |
 | HPA `maxReplicas: 3` | this laptop's memory; the base says 10 |
 
 **The base declares no `volumes:`.** `ml-service` still mounts `model`, so applying the
@@ -1568,6 +1608,29 @@ A separate service would add a network hop and duplicate that. What it would add
 is genuinely new is model-aware routing, which only matters with two or more models.
 Revisit when a second model or a gateway (Phase 8) arrives; `router.proto` stays as the
 design.
+
+### 9.27 Gateway Readiness Does Not Follow the Frontend
+
+**Decided 2026-12-06** (Phase 8.1 step 7). `/readyz` first reported ready only while
+the gateway's connection to the frontend was up. Deleting the frontend pod showed what
+that costs with one gateway:
+
+| After delete | `/readyz` | Clients got |
+|---|---|---|
+| 0–11 s | 503 | JSON 503 `unavailable` |
+| 11–26 s | no answer | **connection refused**: no ready gateway, so no Service endpoints |
+
+**Chosen:** readiness reflects only the gateway's own state (for 8.1 the same as
+`/healthz`). Retest: the same restart gave 23 s of JSON 503 `unavailable`, then 200,
+and no refused connection.
+
+**Why:** taking a pod out of rotation helps only if another pod can do better. Every
+gateway shares the one frontend, so all would go unready together, and clients lose the
+error body, `X-Request-Id` and metrics. The same reasoning as the worker's liveness
+ignoring the model (§9.18). Frontend trouble stays visible as 503s in
+`gateway_requests_total` and the logs. Checks of the gateway's own state belong in
+`/readyz`, e.g. API keys loaded (8.2).
+
 ---
 
 ## 10. Current Gaps and Next Steps
@@ -1598,11 +1661,13 @@ design.
 - Async gRPC ML server (`grpc.aio`), no 10-request cap
 - vLLM backend (`--backend vllm`) with continuous batching, warm-up and cancellation:
   2865 tok/s per T4 replica through the full chain, ~143× llama.cpp (Colab-verified)
+- A public HTTP/JSON API through the gateway (Phase 8.1): input validated at the edge,
+  per-request `max_tokens`, clear 400/503/504 errors, traces that start at the gateway
 
 ### 10.2 What Is Not Yet Built
 - vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
 - Router service (no model-aware selection)
-- API Gateway (no auth, no rate limiting)
+- Gateway API keys, rate limits and token quotas, TLS (Phase 8.2–8.4)
 - Streaming responses
 - Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
 
@@ -1610,18 +1675,39 @@ design.
 
 ### 10.3 Immediate Next Action
 ```
-Phase 7 is complete. Choose the next step:
-1. Phase 8: API gateway (auth, rate limiting, request validation, TLS)
-2. M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
-3. Small gaps from Phase 7: grpc.health.v1 in the ML service (liveness restart of a
-   frozen model); detecting a slow-but-working pod
+Phase 8.1 is complete. Next: 8.2, API keys (PHASE8_PLAN.md §5).
+Also open:
+- M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
+- Small gaps from Phase 7: grpc.health.v1 in the ML service (liveness restart of a
+  frozen model); detecting a slow-but-working pod
+- The pre-existing issues in §10.4
 ```
+
+### 10.4 Known Issues (pre-existing, found during Phase 8.1)
+
+Found while testing the gateway; none is caused by it, and none is fixed yet.
+
+1. **Empty completions.** About a third of short requests return `""` with 0 tokens in
+   ~50–150 ms, on both workers. The worker samples at temperature 0.7 and the raw prompt
+   has no chat template, so TinyLlama sometimes samples end-of-text first; llama.cpp
+   doesn't count it. Matters for clients and for the 8.3 token quota (charged 0).
+   Likely fixes: the chat template, or a lower temperature or a client-set one.
+2. **Slow stop after cancellation.** On a 1 s timeout the worker cancels at 1.0 s and the
+   ML service logs "caller gone" at 1.2 s, but "generation cancelled" only at 5.6 s: the
+   model stayed busy ~4.4 s for nobody. §10.1 says an abandoned generation stops within a
+   token; this case contradicts it. Needs a look at where the stop check runs.
+3. **Misleading worker log line.** The worker logs "cancelled while in queue" for a
+   request that a processor had already picked up: `Predict`'s `select` can't tell
+   whether the request is still queued.
+4. **Slow first requests on a cold model.** 26 s for 1 token after ~48 idle minutes, and
+   54 s for 8 tokens on freshly started workers (warm: 0.1–1.5 s). Consistent with the
+   page-cache and Windows-paging caveat in §6.5; affects any timing taken first.
 
 ---
 
 ## Summary
 
-As of 2026-12-04, the full distributed stack serves real TinyLlama inference end-to-end
+As of 2026-12-06, the full distributed stack serves real TinyLlama inference end-to-end
 under Docker Compose and on a local 3-node kind cluster, with bounded queues,
 backpressure, Prometheus metrics, graceful shutdown of every container, gRPC load
 balancing across pods, ordered pod startup and shutdown, warm-up-gated readiness,
@@ -1629,7 +1715,8 @@ automatic discovery of scaled-up pods, autoscaling on queue depth, and cancellat
 abandoned generations in place. A vLLM backend with continuous batching serves
 2865 tok/s per T4 replica through the full chain (Colab-verified). Every request is
 observable (JSON logs, traces in Jaeger, a Grafana dashboard), and a pod whose model
-fails leaves rotation in seconds.
+fails leaves rotation in seconds. A gateway is the one public entry point: an HTTP/JSON API with
+validation at the edge and clear errors, in front of the gRPC stack (Phase 8.1).
 
 **Milestone log:**
 ```
@@ -1645,7 +1732,9 @@ fails leaves rotation in seconds.
              2865 tok/s per T4 replica; M4–M5 deferred)
 ✅ Phase 7 — Observability + routing (JSON logs, OTel tracing, Grafana, DNS-polling
              discovery, round_robin kept after measurement, ML circuit breaker)
+🔄 Phase 8 — API gateway: 8.1 done (HTTP/JSON edge, validation, error mapping,
+             traces from the edge); API keys, rate limits, TLS next
 ```
 
-Next: Phase 8 (API gateway) or the deferred Phase 6 M4–M5 — see §10.3.
+Next: Phase 8.2 (API keys) — see §10.3.
 The dynamic batcher was evaluated and cancelled — see §9.8.

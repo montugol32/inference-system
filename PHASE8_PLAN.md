@@ -3,7 +3,7 @@
 **Type:** Forward-looking plan. Fold the results into `project_2.md` as each milestone
 lands, and turn this file into a stub when Phase 8 is done.
 **Written:** 2026-12-04
-**Status:** ✅ Decisions D1–D7 approved 2026-12-04; 8.1 in progress.
+**Status:** ✅ Decisions D1–D7 approved 2026-12-04. ✅ 8.1 done 2026-12-06 (results under 8.1). Next: 8.2.
 **Where:** laptop + the kind cluster; no GPU.
 
 ---
@@ -118,7 +118,7 @@ Secret.**
 | Frontend API | gRPC `InferenceService.Predict` (`proto/inference/inference.proto`) on :8080 in the cluster |
 | Request id | set by the client today; the gateway will generate it and return it as `X-Request-Id` |
 | Logging, tracing, metrics | `internal/logging`, `internal/tracing`, `internal/metrics`; the gateway reuses them |
-| Exposure | frontend NodePort 30080 → host 18080 (`k8s/overlays/local/frontend-nodeport.yaml`) |
+| Exposure | before 8.1: frontend NodePort 30080 → host 18080. Since 8.1: the gateway (`k8s/overlays/local/gateway-nodeport.yaml`); the frontend is ClusterIP only |
 | Dashboard | Grafana from `k8s/monitoring/dashboards/inference.json` |
 
 ---
@@ -138,7 +138,7 @@ X-Request-Id: 20261204-...
  "usage": {"completion_tokens": 64}, "latency_ms": 7012, "worker_id": "inference-pair-..."}
 
 400 Bad Request
-{"error": {"type": "invalid_request", "message": "max_tokens must be 1-512", "request_id": "..."}}
+{"error": {"type": "invalid_request", "message": "max_tokens must be 1-128", "request_id": "..."}}
 ```
 
 **Validation:**
@@ -146,11 +146,13 @@ X-Request-Id: 20261204-...
 - **`prompt`:** non-empty, ≤ 8000 characters. TinyLlama's context is 2048 tokens; a
   token-accurate check would need the tokenizer, out of scope.
 - **`model`:** must be `tinyllama`; others get 400, ready for model-aware routing later.
-- **`max_tokens`:** 1–512, default 128.
+- **`max_tokens`:** 1–`--max-tokens-limit`, default 128 (or the limit, if lower). The limit
+  must equal the workers' `--max-tokens`: 128 in kind (changed in 8.1 step 7, below).
 - **`timeout_ms`:** 1000–90000, default 60000. It becomes the gRPC deadline.
 
 **Other endpoints:**
-- `GET /healthz` (process up) and `GET /readyz` (can reach the frontend);
+- `GET /healthz` (process up) and `GET /readyz` (this gateway can serve; it does *not*
+  check the frontend, changed in 8.1 step 7, below);
 - `/metrics` on its own port, like the other services.
 
 **HTTP server hygiene:** `ReadHeaderTimeout` (against slow-header attacks), read/write
@@ -182,6 +184,52 @@ Each has a prediction written before the run, and a done check.
 - **Prediction:** gateway overhead < 5 ms per request (the HTTP parse plus one more gRPC
   hop), invisible against seconds of generation. A load run through the gateway matches
   one straight to the frontend within noise.
+
+**Result (2026-12-06): ✅ done.** Commits `da0f8b8`…`5c84d3a` plus the step 7 fixes.
+Images: gateway v0.8.1, frontend v0.8.0, worker v0.8.0, ML v0.7.1 (unchanged).
+
+| Check | Result on the kind cluster |
+|---|---|
+| Completion with `usage` | `max_tokens` 1 / 16 / 128 → 1 / 16 / 128 tokens; no `max_tokens` → 128 |
+| Bad input → 400 at the edge | 5 kinds of bad body → 400, 70 KB body → 413, `GET` → 405; **0** of the rejected request ids in frontend or worker logs |
+| 504 | `timeout_ms: 1000` → 504 after 1.0s; the deadline reached frontend, worker and ML service |
+| 503 overload | 300 requests at once → 214 × 200, 86 × 503 `overloaded` with `Retry-After: 2` |
+| 503 no worker | workers scaled to 0 → 503 `unavailable`, no `Retry-After` (after fix 2) |
+| Frontend restart | 23s of JSON 503 `unavailable`, then 200; **no** refused connections (after fix 3) |
+| Trace starts at the gateway | 11 spans, one root `gateway POST /v1/completions`, then frontend → worker → ML |
+| Old gRPC client on 18080 | fails: `http2: frame too large … looked like an HTTP/1.1 header` (expected, D2) |
+
+**Prediction "overhead < 5 ms": held at the median.** Measured per request from the
+spans (gateway server span − frontend server span), not as two separate load runs,
+whose difference would drown in seconds of generation variance:
+
+| Load | Request p50 | Gateway overhead p50 | p95 | max |
+|---|---|---|---|---|
+| 50 sequential, 8 tokens | 828 ms | 3.2 ms | 6.4 ms | 9.4 ms |
+| 50 at 8 in flight | 4137 ms | 3.4 ms | 15.8 ms | 26.3 ms |
+
+About 1 ms is the gateway's own code (decode, validate, write); ~2 ms is the extra hop.
+The 33 ms seen on the very first request after deploy was a one-off.
+
+**Step 7 found three problems; each fixed, with a regression test that fails without it:**
+
+1. **The edge accepted `max_tokens` up to 512; the workers run with `--max-tokens 128`.**
+   A request for 300 silently got 128. Now `--max-tokens-limit` (gateway flag, 128 in the
+   manifest) rejects it with a 400 naming the range. Tests: `TestValidateMaxTokensLimit`,
+   `TestMaxTokensLimitEnforced`.
+2. **With no workers, clients were told "all workers are busy, retry later".** The frontend
+   reported `ResourceExhausted` whenever its retries ran out, even when every attempt
+   failed with `Unavailable`. It now reports `Unavailable` unless some attempt reached a
+   busy worker, and counts it as `frontend_requests_total{outcome="unavailable"}`.
+   Test: `TestRetryOutcomeClassification` (frontend).
+3. **`/readyz` followed the frontend, which made a frontend restart worse.** Deleting the
+   frontend pod gave ~15s of "connection refused": the only gateway was unready, so the
+   NodePort had no endpoints. Readiness now reflects only the gateway itself (§9.27 in
+   `project_2.md`). Test: `TestReadyzIgnoresFrontend`.
+
+**Pre-existing issues found along the way** (not Phase 8; recorded in `project_2.md` §10.4):
+empty completions at temperature 0.7, a slow stop after cancellation in the ML service,
+a misleading worker log line, and slow first requests on a cold model.
 
 ### 8.2 — API keys
 - `scripts/make-api-key.sh` (prints a new key once, adds its hash to a local Secret
@@ -256,3 +304,6 @@ Each has a prediction written before the run, and a done check.
 | Date | Decision | Why |
 |---|---|---|
 | 2026-12-04 | D1–D7 approved as written; 8.5 stays optional, decided after 8.4 | see §2 |
+| 2026-12-06 | `max_tokens` limit is a gateway flag, set to the workers' `--max-tokens` (128) | the edge must not accept what the workers silently cap |
+| 2026-12-06 | Frontend reports `Unavailable`, not `ResourceExhausted`, when no attempt reached a busy worker | "busy, retry later" was wrong with no workers at all |
+| 2026-12-06 | Gateway readiness does not depend on the frontend | a restart gave ~15s of refused connections instead of JSON 503s |
