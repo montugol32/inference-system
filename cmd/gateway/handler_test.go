@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -66,12 +71,68 @@ func newTestGatewayWithStop(t *testing.T, f *fakeFrontend) (*gateway, func()) {
 	}
 	t.Cleanup(func() { conn.Close() })
 	return &gateway{client: pb.NewInferenceServiceClient(conn), metrics: metrics.NewGatewayMetrics(),
-		maxTokensLimit: 512}, srv.Stop
+		maxTokensLimit: 512, keys: testKeyStore(t, testKeys...), limiter: newLimiter(nil)}, srv.Stop
 }
 
+// Test API keys: two keys, so a test can show one key does not affect another.
+var (
+	testKey  = testKeyPair{id: "test-1", key: "isk_" + strings.Repeat("a1", 32), lim: generous}
+	testKey2 = testKeyPair{id: "test-2", key: "isk_" + strings.Repeat("b2", 32), lim: generous}
+	testKeys = []testKeyPair{testKey, testKey2}
+	// generous limits keep tests that are not about limits away from them.
+	generous = limits{RequestsPerMinute: 60_000, Burst: 1000, TokensPerDay: 1 << 40}
+)
+
+type testKeyPair struct {
+	id, key string
+	lim     limits
+}
+
+func (k testKeyPair) hash() string {
+	sum := sha256.Sum256([]byte(k.key))
+	return hex.EncodeToString(sum[:])
+}
+
+func (k testKeyPair) entry() string {
+	return fmt.Sprintf(`{"id":%q,"sha256":%q,"requests_per_minute":%d,"burst":%d,"tokens_per_day":%d}`,
+		k.id, k.hash(), k.lim.RequestsPerMinute, k.lim.Burst, k.lim.TokensPerDay)
+}
+
+// keysJSON is a keys.json holding keys.
+func keysJSON(keys ...testKeyPair) string {
+	entries := make([]string, len(keys))
+	for i, k := range keys {
+		entries[i] = k.entry()
+	}
+	return `{"keys":[` + strings.Join(entries, ",") + `]}`
+}
+
+func testKeyStore(t *testing.T, keys ...testKeyPair) *keyStore {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "keys.json")
+	if err := os.WriteFile(path, []byte(keysJSON(keys...)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ks, err := newKeyStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ks
+}
+
+// post sends body with testKey.
 func post(t *testing.T, g *gateway, ctx context.Context, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return postAuth(t, g, ctx, body, "Bearer "+testKey.key)
+}
+
+// postAuth sends body with the given Authorization header ("" = none).
+func postAuth(t *testing.T, g *gateway, ctx context.Context, body, auth string) *httptest.ResponseRecorder {
+	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(body)).WithContext(ctx)
+	if auth != "" {
+		r.Header.Set("Authorization", auth)
+	}
 	rec := httptest.NewRecorder()
 	g.routes().ServeHTTP(rec, r)
 	return rec

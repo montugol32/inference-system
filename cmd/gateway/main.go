@@ -22,13 +22,20 @@ import (
 )
 
 var (
-	port        = flag.Int("port", 8443, "HTTP port of the public API")
+	port        = flag.Int("port", 8443, "HTTPS port of the public API (TLS only, 8.4)")
 	metricsPort = flag.Int("metrics-port", 9100, "HTTP port serving /metrics (kept off the public port)")
 	target      = flag.String("target", "dns:///localhost:8080", "gRPC target of the frontend (Kubernetes: dns:///frontend:8080)")
 	// Must match the workers' --max-tokens (128 in k8s/base/deployment.yaml), or
 	// the workers silently cap what the edge accepted.
 	maxTokensLimit = flag.Int("max-tokens-limit", 512, "Largest max_tokens a request may ask for; set to the workers' --max-tokens")
 	drainTimeout   = flag.Duration("drain-timeout", 30*time.Second, "Max time to finish in-flight requests on shutdown")
+	// The Secret gateway-api-keys, mounted as a directory (never subPath, which
+	// is never updated): see apikeys.go.
+	apiKeysFile     = flag.String("api-keys-file", "/etc/gateway/keys/keys.json", "API key file (ids and SHA-256 hashes, never keys)")
+	apiKeysInterval = flag.Duration("api-keys-reload-interval", 10*time.Second, "How often the API key file and the TLS certificate are re-read")
+	// The Secret gateway-tls (type kubernetes.io/tls), mounted as a directory.
+	tlsCert = flag.String("tls-cert", "/etc/gateway/tls/tls.crt", "TLS certificate (PEM, leaf first)")
+	tlsKey  = flag.String("tls-key", "/etc/gateway/tls/tls.key", "TLS private key (PEM)")
 )
 
 // frontendDialOptions are the options for the connection to the frontend;
@@ -59,9 +66,23 @@ func main() {
 	conn.Connect()
 
 	m := metrics.NewGatewayMetrics()
+	keys, err := newKeyStore(*apiKeysFile, keyReloadMetrics(m))
+	if err != nil {
+		logging.Fatal("failed to load API keys", "file", *apiKeysFile, "error", err)
+	}
+	certs, err := newCertReloader(*tlsCert, *tlsKey)
+	if err != nil {
+		logging.Fatal("failed to load the TLS certificate", "error", err)
+	}
+	reloadCtx, stopReloads := context.WithCancel(context.Background())
+	defer stopReloads()
+	go keys.run(reloadCtx, *apiKeysInterval)
+	go certs.run(reloadCtx, *apiKeysInterval)
+
 	metricsSrv := metrics.Serve(fmt.Sprintf(":%d", *metricsPort), m.Registry())
 
-	g := &gateway{client: pb.NewInferenceServiceClient(conn), metrics: m, maxTokensLimit: *maxTokensLimit}
+	g := &gateway{client: pb.NewInferenceServiceClient(conn), metrics: m, maxTokensLimit: *maxTokensLimit,
+		keys: keys, limiter: newLimiter(nil)}
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", *port),
@@ -71,6 +92,10 @@ func main() {
 		WriteTimeout:      maxTimeoutMs*time.Millisecond + 5*time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,
+		TLSConfig:         serverTLSConfig(certs),
+		// net/http logs TLS handshake failures (a plain-HTTP client, a client
+		// that does not trust our CA) through ErrorLog: keep them in JSON.
+		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
 	}
 
 	drained := make(chan struct{})
@@ -93,9 +118,11 @@ func main() {
 		}
 	}()
 
-	slog.Info("gateway listening", "port", *port, "metrics_port", *metricsPort, "target", *target,
-		"max_tokens_limit", *maxTokensLimit)
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	slog.Info("gateway listening (HTTPS)", "port", *port, "metrics_port", *metricsPort, "target", *target,
+		"max_tokens_limit", *maxTokensLimit, "api_keys", len(keys.current.Load().byHash),
+		"api_keys_file", *apiKeysFile)
+	// HTTPS only (D6): the certificate comes from TLSConfig, so no file names here.
+	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		logging.Fatal("failed to serve", "error", err)
 	}
 	<-drained
@@ -108,4 +135,16 @@ func main() {
 		slog.Warn("tracing flush failed", "error", err)
 	}
 	slog.Info("gateway stopped")
+}
+
+// keyReloadMetrics records each key file load in m.
+func keyReloadMetrics(m *metrics.GatewayMetrics) func(*keySet, error) {
+	return func(s *keySet, err error) {
+		if err != nil {
+			m.KeyReloadErrors.Inc()
+			return
+		}
+		m.KeysLoaded.Set(float64(len(s.byHash)))
+		m.KeyLastReloadOK.SetToCurrentTime()
+	}
 }

@@ -14,7 +14,7 @@ images:
   - name: inference-frontend
     newTag: v0.8.0
   - name: inference-gateway
-    newTag: v0.8.1
+    newTag: v0.8.4
 
 patches:
   - path: model-hostpath.yaml

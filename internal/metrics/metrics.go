@@ -195,9 +195,14 @@ func (m *FrontendMetrics) Registry() *prometheus.Registry { return m.registry }
 type GatewayMetrics struct {
 	registry *prometheus.Registry
 
-	Requests *prometheus.CounterVec // by HTTP status, incl. 499 (client went away)
+	Requests *prometheus.CounterVec // by HTTP status and key_id, incl. 499 (client went away)
 	Rejected *prometheus.CounterVec // rejected at the edge, by reason
 	Latency  prometheus.Histogram   // forwarded requests only, any outcome
+	Tokens   *prometheus.CounterVec // generated tokens, by key_id
+
+	KeysLoaded      prometheus.Gauge   // API keys in the current set
+	KeyReloadErrors prometheus.Counter // reloads that failed (the previous keys stayed)
+	KeyLastReloadOK prometheus.Gauge   // unix time of the last successful load
 }
 
 func NewGatewayMetrics() *GatewayMetrics {
@@ -208,8 +213,8 @@ func NewGatewayMetrics() *GatewayMetrics {
 		registry: reg,
 		Requests: f.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_requests_total",
-			Help: "Completion requests, by HTTP status (499: the client went away).",
-		}, []string{"status"}),
+			Help: "Completion requests, by HTTP status (499: the client went away) and API key id (none: no valid key).",
+		}, []string{"status", "key_id"}),
 		Rejected: f.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_rejected_total",
 			Help: "Requests rejected at the edge before reaching the frontend, by reason.",
@@ -220,6 +225,22 @@ func NewGatewayMetrics() *GatewayMetrics {
 			Name:    "gateway_request_duration_seconds",
 			Help:    "Duration of requests forwarded to the frontend, as observed by the gateway.",
 			Buckets: e2eBuckets,
+		}),
+		Tokens: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_tokens_total",
+			Help: "Tokens generated for completed requests, by API key id.",
+		}, []string{"key_id"}),
+		KeysLoaded: f.NewGauge(prometheus.GaugeOpts{
+			Name: "gateway_api_keys",
+			Help: "API keys in the gateway's current key set.",
+		}),
+		KeyReloadErrors: f.NewCounter(prometheus.CounterOpts{
+			Name: "gateway_api_keys_reload_errors_total",
+			Help: "Failed reloads of the API key file; the previous keys stay in use.",
+		}),
+		KeyLastReloadOK: f.NewGauge(prometheus.GaugeOpts{
+			Name: "gateway_api_keys_last_reload_success_timestamp_seconds",
+			Help: "Unix time of the last successful load of the API key file.",
 		}),
 	}
 }

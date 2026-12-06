@@ -10,6 +10,7 @@ dist/
 /worker
 /frontend
 /client
+/gateway
 
 # Go
 *.test
@@ -66,3 +67,6 @@ coverage.txt
 
 # Local-only docs
 /project_combined.md
+# Local secrets (Phase 8): API key hashes and dev TLS certificates/keys.
+# Created by scripts/api-keys.sh and scripts/make-dev-certs.sh; never committed.
+/secrets/

@@ -42,7 +42,7 @@ func TestMetrics(t *testing.T) {
 	post(t, g, bg, validBody) // 503
 
 	for code, want := range map[string]float64{"200": 2, "400": 3, "503": 1} {
-		if got := testutil.ToFloat64(g.metrics.Requests.WithLabelValues(code)); got != want {
+		if got := testutil.ToFloat64(g.metrics.Requests.WithLabelValues(code, testKey.id)); got != want {
 			t.Errorf("gateway_requests_total{status=%q}: want %v, got %v", code, want, got)
 		}
 	}
@@ -119,6 +119,7 @@ func TestTraceStartsAtGateway(t *testing.T) {
 	const clientTrace = "0af7651916cd43dd8448eb211c80319c"
 	r := httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(validBody))
 	r.Header.Set("traceparent", "00-"+clientTrace+"-b7ad6b7169203331-01")
+	r.Header.Set("Authorization", "Bearer "+testKey.key)
 	w := httptest.NewRecorder()
 	g.routes().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -136,6 +137,9 @@ func TestTraceStartsAtGateway(t *testing.T) {
 	}
 	if v, ok := attr(server, "request_id"); !ok || v.AsString() != w.Header().Get("X-Request-Id") {
 		t.Fatalf("request_id attribute: %v %v", v, ok)
+	}
+	if v, ok := attr(server, "key_id"); !ok || v.AsString() != testKey.id {
+		t.Fatalf("key_id attribute: %v %v", v, ok)
 	}
 	if v, ok := attr(server, "tokens"); !ok || v.AsInt64() != 3 {
 		t.Fatalf("tokens attribute: %v %v", v, ok)
@@ -179,7 +183,7 @@ func TestClientGoneSpan(t *testing.T) {
 	if server.Status().Code != otelcodes.Error {
 		t.Fatalf("want span status Error for a client that went away, got %v", server.Status())
 	}
-	if got := testutil.ToFloat64(g.metrics.Requests.WithLabelValues("499")); got != 1 {
+	if got := testutil.ToFloat64(g.metrics.Requests.WithLabelValues("499", testKey.id)); got != 1 {
 		t.Fatalf("gateway_requests_total{status=\"499\"}: want 1, got %v", got)
 	}
 }

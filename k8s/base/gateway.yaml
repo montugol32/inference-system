@@ -1,5 +1,5 @@
-# The public entry point (Phase 8): HTTP/JSON in, gRPC to the frontend.
-# Auth, limits and validation live here; routing to workers stays in the frontend.
+# The public entry point (Phase 8): HTTPS/JSON in, plaintext gRPC to the frontend.
+# Auth, limits, validation and TLS live here; routing to workers stays in the frontend.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,24 +38,57 @@ spec:
             # the workers silently cap what the gateway accepted.
             - "--max-tokens-limit"
             - "128"
+            - "--api-keys-file"
+            - "/etc/gateway/keys/keys.json"
+            - "--tls-cert"
+            - "/etc/gateway/tls/tls.crt"
+            - "--tls-key"
+            - "/etc/gateway/tls/tls.key"
+          # The Secret is mounted as a directory, never with subPath: a subPath
+          # mount is never updated, so revoking a key would need a restart.
+          volumeMounts:
+            - name: api-keys
+              mountPath: /etc/gateway/keys
+              readOnly: true
+            - name: tls
+              mountPath: /etc/gateway/tls
+              readOnly: true
           ports:
-            - name: http
+            - name: https
               containerPort: 8443
             - name: metrics
               containerPort: 9100
           # Readiness does not follow the frontend (Phase 8.1 step 7): an unready
           # gateway meant "connection refused" instead of a JSON 503.
+          # HTTPS probes: the kubelet does not verify the certificate.
           readinessProbe:      # this gateway can serve
             httpGet:
+              scheme: HTTPS
               path: /readyz
-              port: http
+              port: https
             periodSeconds: 5
           livenessProbe:       # process is up; never depends on the frontend
             httpGet:
+              scheme: HTTPS
               path: /healthz
-              port: http
+              port: https
             periodSeconds: 10
             failureThreshold: 3
+      volumes:
+        # Created by scripts/api-keys.sh (ids and SHA-256 hashes only), not by
+        # Kustomize: a secretGenerator's hash suffix would restart the gateway on
+        # every key change. Until the Secret exists the pod waits in
+        # ContainerCreating.
+        - name: api-keys
+          secret:
+            secretName: gateway-api-keys
+            defaultMode: 0440
+        # Created by scripts/make-dev-certs.sh (type kubernetes.io/tls: tls.crt,
+        # tls.key). Re-read like the keys: a renewed certificate needs no restart.
+        - name: tls
+          secret:
+            secretName: gateway-tls
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service
@@ -66,6 +99,6 @@ spec:
   selector:
     app: gateway
   ports:
-    - name: http
+    - name: https
       port: 8443
-      targetPort: http
+      targetPort: https
