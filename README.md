@@ -191,19 +191,25 @@ kind create cluster --config k8s/kind-cluster.yaml
 # kind nodes cannot see host images: build with a version tag, then load
 docker build -t inference-worker:v0.8.0   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.8.0 -f cmd/frontend/Dockerfile .
-docker build -t inference-gateway:v0.8.1  -f cmd/gateway/Dockerfile .
+docker build -t inference-gateway:v0.8.4  -f cmd/gateway/Dockerfile .
 docker build -t inference-ml:v0.7.1       -f ml/Dockerfile .
-for img in inference-worker:v0.8.0 inference-frontend:v0.8.0 inference-gateway:v0.8.1 inference-ml:v0.7.1; do
+for img in inference-worker:v0.8.0 inference-frontend:v0.8.0 inference-gateway:v0.8.4 inference-ml:v0.7.1; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
+scripts/make-dev-certs.sh                  # dev CA + certificate → Secret gateway-tls
+KEY=$(scripts/api-keys.sh add dev-1)       # printed once; only its hash is stored
 kubectl apply -k k8s/overlays/local    # Kustomize: base + kind-specific overlay
-curl -s localhost:18080/v1/completions \
+curl -s --cacert secrets/tls/ca.crt https://localhost:18080/v1/completions \
+  -H "Authorization: Bearer $KEY" \
   -d '{"model":"tinyllama","prompt":"The capital of France is","max_tokens":8}'
 ```
 
-The API gateway (Phase 8) is exposed on host port **18080** as HTTP/JSON; the frontend is
-internal only. On WSL2 you need cgroup v2 and a higher inotify
+The API gateway (Phase 8) is exposed on host port **18080** as HTTPS/JSON, with API keys,
+per-key rate limits and daily token quotas (`scripts/api-keys.sh add <id> --rpm 60
+--burst 10 --tokens-per-day 100000`; `revoke <id>` takes effect in about a minute,
+without a restart). Keys and dev certificates live in `secrets/`, which is gitignored.
+The frontend is internal only. On WSL2 you need cgroup v2 and a higher inotify
 limit before the cluster will start; see §6.5 of [project_2.md](project_2.md).
 
 Each pod starts in a fixed order: the ML service runs as a native sidecar and the worker waits for

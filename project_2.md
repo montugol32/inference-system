@@ -212,9 +212,12 @@ inference-system/
 │   ├── frontend/
 │   │   ├── main.go                 # DNS + gRPC round_robin frontend, shed-retry, 90s deadline
 │   │   └── Dockerfile
-│   ├── gateway/                    # Phase 8: the public HTTP/JSON entry point (§4.8)
-│   │   ├── main.go                 # HTTP server, timeouts, drain; gRPC client to the frontend
-│   │   ├── handler.go              # POST /v1/completions, /healthz, /readyz, request ids
+│   ├── gateway/                    # Phase 8: the public HTTPS/JSON entry point (§4.8)
+│   │   ├── main.go                 # HTTPS server, timeouts, drain; gRPC client to the frontend
+│   │   ├── handler.go              # POST /v1/completions (auth → limits → validate → forward), probes
+│   │   ├── apikeys.go              # keys.json: hashes + limits, strict parse, reload (8.2)
+│   │   ├── limits.go               # per-key request bucket + daily token quota (8.3)
+│   │   ├── tls.go                  # certificate from the Secret, reloaded (8.4)
 │   │   ├── validate.go             # body decoding and field validation (400/413)
 │   │   ├── errors.go               # gRPC code → HTTP status (D7), JSON error body
 │   │   └── Dockerfile
@@ -270,10 +273,10 @@ inference-system/
 │   │   │                           #   annotations; no replicas (HPA), no tags, no volumes
 │   │   ├── service-worker.yaml     # headless Service for the pairs (clusterIP: None)
 │   │   ├── frontend.yaml           # frontend Deployment + ClusterIP Service
-│   │   ├── gateway.yaml            # gateway Deployment (1 replica) + ClusterIP Service
+│   │   ├── gateway.yaml            # gateway Deployment (1 replica, key + TLS Secrets) + Service
 │   │   └── hpa.yaml                # HPA on worker_queue_depth (target 2), max 10
 │   ├── overlays/local/             # kind on this laptop: kubectl apply -k k8s/overlays/local
-│   │   ├── kustomization.yaml      # image tags (ml v0.7.1; worker, frontend v0.8.0; gateway v0.8.1)
+│   │   ├── kustomization.yaml      # image tags (ml v0.7.1; worker, frontend v0.8.0; gateway v0.8.4)
 │   │   ├── model-hostpath.yaml     # model volume = hostPath /models
 │   │   ├── gateway-nodeport.yaml   # gateway Service → NodePort 30080 (frontend until Phase 8)
 │   │   ├── tracing-*.yaml          # OTEL_EXPORTER_OTLP_* for frontend, gateway, pairs
@@ -282,6 +285,10 @@ inference-system/
 │       ├── prometheus-values.yaml          # Helm values: server only, 15s scrape
 │       └── prometheus-adapter-values.yaml  # Helm values: one rule → worker_queue_depth
 │
+├── scripts/
+│   ├── api-keys.sh                 # add|limits|revoke|list API keys → Secret gateway-api-keys
+│   └── make-dev-certs.sh           # dev CA + server certificate → Secret gateway-tls
+├── secrets/                        # local key hashes and dev certificates (gitignored)
 ├── bin/                            # built binaries (gitignored)
 ├── docker-compose.yml              # full 7-service stack
 ├── Makefile
@@ -678,9 +685,10 @@ prometheus-adapter serves it through `custom.metrics.k8s.io` (§9.21). It counts
 
 ### 4.8 Gateway (`cmd/gateway`, Phase 8) and Router
 
-**Gateway — ✅ 8.1 built** (validation, error mapping, observability; API keys, rate
-limits and TLS are 8.2–8.4, `PHASE8_PLAN.md`). The one public entry point: HTTP/JSON
-in, gRPC to the frontend. Host port 18080 reaches it; the frontend is ClusterIP only.
+**Gateway — ✅ 8.1–8.4 built** (`PHASE8_PLAN.md`). The one public entry point: HTTPS/JSON
+in, plaintext gRPC to the frontend. Host port 18080 reaches it; the frontend is ClusterIP
+only. Every request is checked in this order: API key → request rate → validation →
+token quota → frontend.
 
 ```
 POST /v1/completions  {"model":"tinyllama","prompt":"...","max_tokens":64,"timeout_ms":60000}
@@ -695,11 +703,35 @@ POST /v1/completions  {"model":"tinyllama","prompt":"...","max_tokens":64,"timeo
   worker was reachable; 504 on `timeout_ms`; 500 with only the request id (the real
   error is logged); a client that leaves is logged as 499, nothing written.
 - **Request ids** are always made by the gateway and returned as `X-Request-Id`.
-- **Observability:** `gateway_requests_total{status}`, `gateway_rejected_total{reason}`,
-  `gateway_request_duration_seconds` on `:9100` (not the public port). Traces start at
-  the gateway; a client's `traceparent` becomes a link, never the parent.
+- **API keys (8.2):** `Authorization: Bearer isk_…`. The Secret `gateway-api-keys`
+  holds `keys.json`: ids, SHA-256 hashes and limits, never keys. The gateway looks keys
+  up by hash and re-reads the file every 10 s. Revocation took 59–77 s with no restart
+  (the kubelet's pod sync dominates). No, wrong or revoked key → 401 `unauthorized`.
+  Managed with `scripts/api-keys.sh add|limits|revoke|list`; the local file
+  `secrets/api-keys.json` is gitignored.
+- **Limits (8.3), per key, in this process's memory:** `requests_per_minute` + `burst`
+  (token bucket) and `tokens_per_day` (UTC). The token quota reserves `max_tokens`, then
+  charges the real count. Over either limit → 429 `rate_limited` / `quota_exceeded` with
+  `Retry-After`. Responses carry `X-RateLimit-Limit/-Remaining/-Reset` (requests) and
+  `X-RateLimit-Limit-Tokens/-Remaining-Tokens`. With N gateway replicas a key would get
+  N× its limits; we run 1.
+- **TLS (8.4):** HTTPS only, TLS 1.2+ (1.3 negotiated). The certificate comes from the
+  Secret `gateway-tls`, made by `scripts/make-dev-certs.sh` (a local CA in
+  `secrets/tls/`), and is re-read every 10 s. Clients use
+  `curl --cacert secrets/tls/ca.crt`, never `-k`. Plain HTTP gets a 400 from net/http.
+- **Observability:** on `:9100`, plain HTTP and never the public port:
+  - `gateway_requests_total{status,key_id}` (`key_id="none"` before auth);
+  - `gateway_rejected_total{reason}`;
+  - `gateway_tokens_total{key_id}`;
+  - `gateway_request_duration_seconds`;
+  - `gateway_api_keys`, `gateway_api_keys_reload_errors_total`.
+
+  `key_id` is also in the logs and on the span; the key never is (a test checks).
+  Traces start at the gateway; a client's `traceparent` becomes a link, never the
+  parent. The Grafana dashboard has a "Gateway (per API key)" row.
 - **Probes:** `/healthz` and `/readyz` both reflect only the gateway itself (§9.27).
-- **Cost:** ~3 ms per request at the median (p95 6–16 ms), against 0.8–4 s of generation.
+- **Cost:** ~3 ms per request at the median (p95 6–16 ms), against 0.8–4 s of
+  generation. A TLS handshake adds ~11 ms once per connection.
 
 **Router — 📋 not built** (§9.26): `proto/router/router.proto` exists as the design;
 `internal/router/` is empty.
@@ -817,19 +849,24 @@ kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image
 # Versioned tags only, never :latest — new code gets a new tag.
 docker build -t inference-worker:v0.8.0   -f cmd/worker/Dockerfile .
 docker build -t inference-frontend:v0.8.0 -f cmd/frontend/Dockerfile .
-docker build -t inference-gateway:v0.8.1  -f cmd/gateway/Dockerfile .
+docker build -t inference-gateway:v0.8.4  -f cmd/gateway/Dockerfile .
 docker build -t inference-ml:v0.7.1       -f ml/Dockerfile .   # slow the first time (llama-cpp compiles)
-for img in inference-worker:v0.8.0 inference-frontend:v0.8.0 inference-gateway:v0.8.1 inference-ml:v0.7.1; do
+for img in inference-worker:v0.8.0 inference-frontend:v0.8.0 inference-gateway:v0.8.4 inference-ml:v0.7.1; do
   kind load docker-image $img --name inference --nodes inference-worker,inference-worker2
 done
 
 kubectl apply -f k8s/observability/jaeger.yaml   # tracing backend (Phase 7.2)
+# The gateway's two Secrets, made locally (secrets/, gitignored) — before apply -k,
+# or the gateway pod waits in ContainerCreating.
+scripts/make-dev-certs.sh                          # dev CA + certificate → gateway-tls
+KEY=$(scripts/api-keys.sh add dev-1)               # printed once; only its hash is stored
 kubectl apply -k k8s/overlays/local    # Kustomize: base + kind-specific overlay
 kubectl get pods -o wide                               # one inference-pair pod per node
 
-# Host port 18080 is the gateway (HTTP/JSON) since Phase 8; the gRPC client no longer
+# Host port 18080 is the gateway (HTTPS/JSON) since Phase 8; the gRPC client no longer
 # reaches the frontend from the host.
-curl -s localhost:18080/v1/completions \
+curl -s --cacert secrets/tls/ca.crt https://localhost:18080/v1/completions \
+  -H "Authorization: Bearer $KEY" \
   -d '{"model":"tinyllama","prompt":"The capital of France is","max_tokens":8}'
 ```
 
@@ -1018,16 +1055,17 @@ retries, and model-aware routing needs a second model (`PHASE7_PLAN.md` §2, §9
 | 7.4 Routing | keep `round_robin`; DNS-polling discovery (`dnspoll`) replaces the 30s-reconnect trick (§9.24) |
 | 7.5 Breaker | a frozen model: 12 of 24 failures → **0 of 24**; pod out of rotation in ~6–8s (§9.25) |
 
-### 🔄 Phase 8: API Gateway — 8.1 COMPLETE (2026-12-06)
+### ✅ Phase 8: API Gateway — COMPLETE (2026-12-06)
 Plan, measurements and reasoning: [`PHASE8_PLAN.md`](PHASE8_PLAN.md). A separate
-`cmd/gateway` in front of the frontend: HTTP/JSON at the edge, gRPC inside (§4.8).
+`cmd/gateway` in front of the frontend: HTTPS/JSON at the edge, gRPC inside (§4.8).
 
 | Milestone | Result |
 |---|---|
 | 8.1 Gateway skeleton | HTTP/JSON → frontend; validation, D7 error mapping, metrics, traces from the gateway; ~3 ms overhead at p50. Step 7 fixed 3 problems: `max_tokens` limit, frontend retry classification, readiness (§9.27) |
-| 8.2 API keys | 📋 next |
-| 8.3 Rate limits, token quotas | 📋 |
-| 8.4 TLS | 📋 |
+| 8.2 API keys | no / wrong key → 401; `key_id` in logs, spans, metrics; revocation without restart in **59–77 s** (5 trials, kubelet pod sync); a broken key file on the live gateway kept the old keys |
+| 8.3 Rate limits, token quotas | burst 5 + 6/min: 20 at once → **exactly 5 × 200, 15 × 429**; `tokens_per_day: 200` → charged to exactly 200, then 429 until UTC midnight; other keys unaffected |
+| 8.4 TLS | HTTPS only: `curl --cacert` 200 over TLS 1.3, plain HTTP → 400, untrusted client refused; handshake ~11 ms once per connection |
+| 8.5 Gateway API (optional) | ⏭️ skipped: not needed for the first release (`PHASE8_PLAN.md` 8.5) |
 
 ---
 
@@ -1629,7 +1667,8 @@ gateway shares the one frontend, so all would go unready together, and clients l
 error body, `X-Request-Id` and metrics. The same reasoning as the worker's liveness
 ignoring the model (§9.18). Frontend trouble stays visible as 503s in
 `gateway_requests_total` and the logs. Checks of the gateway's own state belong in
-`/readyz`, e.g. API keys loaded (8.2).
+`/readyz`. API keys and the certificate need none: the gateway does not start without
+them, and a failed reload keeps the last good ones (8.2, 8.4).
 
 ---
 
@@ -1661,13 +1700,17 @@ ignoring the model (§9.18). Frontend trouble stays visible as 503s in
 - Async gRPC ML server (`grpc.aio`), no 10-request cap
 - vLLM backend (`--backend vllm`) with continuous batching, warm-up and cancellation:
   2865 tok/s per T4 replica through the full chain, ~143× llama.cpp (Colab-verified)
-- A public HTTP/JSON API through the gateway (Phase 8.1): input validated at the edge,
-  per-request `max_tokens`, clear 400/503/504 errors, traces that start at the gateway
+- A public HTTPS/JSON API through the gateway (Phase 8): input validated at the edge,
+  per-request `max_tokens`, clear 400/401/429/503/504 errors, traces that start at the
+  gateway
+- API keys stored as hashes, revocable without a restart; per-key request rate and daily
+  token quota; TLS at the edge with a reloadable certificate
 
 ### 10.2 What Is Not Yet Built
 - vLLM on Kubernetes with a GPU, and an HPA metric for it (deferred M4–M5, `PHASE6_PLAN.md`)
 - Router service (no model-aware selection)
-- Gateway API keys, rate limits and token quotas, TLS (Phase 8.2–8.4)
+- Shared (multi-replica) rate limits; the gateway runs 1 replica (D5)
+- Kubernetes Gateway API in front of the gateway (8.5, skipped for the first release)
 - Streaming responses
 - Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
 
@@ -1675,7 +1718,7 @@ ignoring the model (§9.18). Frontend trouble stays visible as 503s in
 
 ### 10.3 Immediate Next Action
 ```
-Phase 8.1 is complete. Next: 8.2, API keys (PHASE8_PLAN.md §5).
+Phase 8 is complete (8.5 skipped). Next: release preparation.
 Also open:
 - M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
 - Small gaps from Phase 7: grpc.health.v1 in the ML service (liveness restart of a
@@ -1715,8 +1758,9 @@ automatic discovery of scaled-up pods, autoscaling on queue depth, and cancellat
 abandoned generations in place. A vLLM backend with continuous batching serves
 2865 tok/s per T4 replica through the full chain (Colab-verified). Every request is
 observable (JSON logs, traces in Jaeger, a Grafana dashboard), and a pod whose model
-fails leaves rotation in seconds. A gateway is the one public entry point: an HTTP/JSON API with
-validation at the edge and clear errors, in front of the gRPC stack (Phase 8.1).
+fails leaves rotation in seconds. A gateway is the one public entry point: an HTTPS/JSON API
+with API keys, per-key rate limits and token quotas, validation at the edge and clear
+errors, in front of the gRPC stack (Phase 8.1–8.4).
 
 **Milestone log:**
 ```
@@ -1732,9 +1776,10 @@ validation at the edge and clear errors, in front of the gRPC stack (Phase 8.1).
              2865 tok/s per T4 replica; M4–M5 deferred)
 ✅ Phase 7 — Observability + routing (JSON logs, OTel tracing, Grafana, DNS-polling
              discovery, round_robin kept after measurement, ML circuit breaker)
-🔄 Phase 8 — API gateway: 8.1 done (HTTP/JSON edge, validation, error mapping,
-             traces from the edge); API keys, rate limits, TLS next
+✅ Phase 8 — API gateway: HTTP/JSON edge, validation, error mapping, traces from
+             the edge; API keys; per-key rate limits + token quotas; TLS
+             (8.5 Gateway API skipped)
 ```
 
-Next: Phase 8.2 (API keys) — see §10.3.
+Next: release preparation — see §10.3.
 The dynamic batcher was evaluated and cancelled — see §9.8.

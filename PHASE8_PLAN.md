@@ -3,7 +3,8 @@
 **Type:** Forward-looking plan. Fold the results into `project_2.md` as each milestone
 lands, and turn this file into a stub when Phase 8 is done.
 **Written:** 2026-12-04
-**Status:** ✅ Decisions D1–D7 approved 2026-12-04. ✅ 8.1 done 2026-12-06 (results under 8.1). Next: 8.2.
+**Status:** ✅ **Phase 8 complete (2026-12-06).** Decisions D1–D7 approved 2026-12-04;
+8.1–8.4 done 2026-12-06 (results under each milestone); 8.5 skipped (see 8.5).
 **Where:** laptop + the kind cluster; no GPU.
 
 ---
@@ -242,6 +243,46 @@ a misleading worker log line, and slow first requests on a cold model.
 - **Prediction:** revocation takes **~60–90s**: the kubelet's Secret sync period plus
   the gateway's re-read interval. Not instant; record the number.
 
+**Result (2026-12-06): ✅ done.** Built and first checked as gateway v0.8.2; the final
+image is v0.8.4 (8.2–8.4 together, see 8.3).
+
+**Built:**
+- `cmd/gateway/apikeys.go`: `keys.json` parsed strictly (unknown fields, duplicate ids or
+  hashes, a malformed hash, an empty list: all errors). Startup without a valid file is
+  fatal; a failed reload keeps the last good set, logs once, and counts
+  `gateway_api_keys_reload_errors_total`. Re-read every 10s
+  (`--api-keys-reload-interval`); the key set is swapped atomically.
+- Auth runs first: 401 `unauthorized` with `WWW-Authenticate: Bearer`, the same message
+  for a missing, wrong or revoked key; reasons `missing_key` / `invalid_key` in
+  `gateway_rejected_total`. `key_id` in every log line after auth, on the span, and in
+  `gateway_requests_total{status, key_id}` (`none` before auth) and
+  `gateway_tokens_total{key_id}`.
+- `scripts/api-keys.sh add|limits|revoke|list|apply`, not `make-api-key.sh`. The local file
+  `secrets/api-keys.json` (gitignored) holds ids and hashes; the script applies the Secret
+  `gateway-api-keys`, mounted as a directory (never `subPath`).
+- **Tests:** parsing (13 cases), lookup, fail-fast startup, reload across a kubelet-style
+  `..data` symlink swap, a broken reload keeping the last good set and logging once,
+  every 401 case before validation, revocation through the handler, and
+  `TestKeyNeverLogged`. That last test was checked against a mutation that logs the
+  `Authorization` header: it fails.
+
+| Check | Result on the kind cluster |
+|---|---|
+| No key | 401, `WWW-Authenticate: Bearer realm="inference"`, `reason=missing_key` |
+| Wrong key | 401, same body, `reason=invalid_key` |
+| Valid key | 200; `key_id=dev-1` in the gateway log lines, on the span in Jaeger and in `gateway_requests_total` / `gateway_tokens_total` |
+| Revocation, 5 trials, no restart | **66, 77, 76, 59, 62 s** (mean 68 s); gateway restarts: 0 |
+| Adding a key, same trials | 9, 78, 59, 61, 61 s |
+| Broken key file on the live gateway | the v0.8.2 gateway got a file with 8.3's new fields: reload failed (`unknown field "requests_per_minute"`), counted, old keys kept working |
+
+**Prediction "~60–90 s": held (59–77 s).** Before measuring I had revised it to "1–70 s,
+mean ~35 s", reasoning that the kubelet's `Watch` strategy delivers Secret changes at
+once. It doesn't: the watch keeps the kubelet's *cache* fresh, but the file in the pod
+is rewritten only when the kubelet next syncs the pod (every `syncFrequency`, 1 min, plus
+jitter). The gateway's 10 s re-read adds the rest. To revoke faster, shorten the
+kubelet's sync, or have the gateway read the Secret from the API server with a watch
+(it would need RBAC to read Secrets). Neither is worth it for a dev cluster.
+
 ### 8.3 — Rate limits and token quotas
 - Per-key `requests_per_minute` + `burst`, and `tokens_per_day`, from the same Secret.
 - **429 responses** carry `Retry-After` and `X-RateLimit-Limit` / `-Remaining` /
@@ -258,6 +299,44 @@ a misleading worker log line, and slow first requests on a cold model.
   in memory. The quota resets at UTC midnight; tested with an injected clock, not by
   waiting.
 
+**Result (2026-12-06): ✅ done** (gateway v0.8.4).
+
+**Built:**
+- `cmd/gateway/limits.go`: per key, a `golang.org/x/time/rate` bucket
+  (`requests_per_minute`, `burst`) and a token count per UTC day. All three fields are
+  required for every key in `keys.json`, with no defaults. A reload that changes a key's
+  limits applies them from that moment, without resetting its counts.
+- **Order:** auth → request bucket (before validation, so invalid requests count too) →
+  validation → token quota → frontend.
+- **Deviation: the quota *reserves* `max_tokens`** before forwarding. The reservation is
+  then replaced by the real `tokens_generated`, or released if the request fails. A plain
+  "enough left?" check would let concurrent requests from one key pass it together and
+  overshoot. `TestConcurrentReservationsDoNotOvershoot`: 50 concurrent requests for 10
+  tokens against 200 → exactly 20.
+- **429:** `rate_limited` or `quota_exceeded`, with `Retry-After` (rounded up). Every
+  authenticated response carries `X-RateLimit-Limit` / `-Remaining` / `-Reset` for the
+  request bucket. `-Reset` is the seconds until the bucket is full again. Responses past
+  the request bucket also carry `X-RateLimit-Limit-Tokens` / `-Remaining-Tokens`.
+- **Tests:** an injected clock for the bucket (exact counts, Retry-After 10 s, refill),
+  the quota, UTC midnight (Retry-After 10 s at 23:59:50 UTC, from a +05:30 clock), a
+  reservation across midnight, limits changed by a reload, and the burst and quota checks
+  through the handler. Two mutations were checked: dropping the reservation fails 4 tests;
+  losing per-key state fails the burst tests.
+
+| Check | Result on the kind cluster |
+|---|---|
+| Burst: 20 concurrent requests, `burst: 5`, `requests_per_minute: 6` | **5 × 200, 15 × 429** `rate_limited`; `Retry-After: 9`, `X-RateLimit-Limit: 6`, `-Remaining: 0`, `-Reset: 49` |
+| Quota: `tokens_per_day: 200` | `max_tokens` 64 until refused at 20 left (`429 quota_exceeded`, "20 of 200 tokens left"), then `max_tokens` 1 × 20 → `gateway_tokens_total{key_id="quota-test"}` **= 200** exactly, next request 429 |
+| Quota Retry-After | 57106 s = until UTC midnight |
+| Other key unaffected | `dev-2` → 200 right after |
+
+**Prediction "exact counts, no off-by-one": held.**
+
+**Why 8.3 has no image of its own:** the v0.8.3 image was built from a tree that already
+contained 8.4. It refused to start without a certificate (fail fast). The rolling update
+kept the v0.8.2 pod serving, so clients saw nothing. 8.3 and 8.4 shipped together as
+v0.8.4.
+
 ### 8.4 — TLS
 - `scripts/make-dev-certs.sh` (a CA + server cert for `localhost` and the Service DNS
   name); a `tls` Secret mounted into the gateway; the gateway serves HTTPS only.
@@ -268,10 +347,48 @@ a misleading worker log line, and slow first requests on a cold model.
 - **Prediction:** no measurable latency change after the first request; the TLS
   handshake is paid once per connection.
 
+**Result (2026-12-06): ✅ done** (gateway v0.8.4).
+
+**Built:**
+- `cmd/gateway/tls.go`: HTTPS only on 8443, TLS 1.2 minimum. The certificate comes from
+  the Secret `gateway-tls`, mounted as a directory and re-read every 10 s with the keys,
+  so a renewed certificate needs no restart. A broken pair keeps the current certificate.
+  A missing one at startup is fatal.
+- TLS handshake errors go to the JSON log (`http.Server.ErrorLog`).
+- Metrics (9100) and gRPC to the frontend stay plaintext inside the cluster.
+- `scripts/make-dev-certs.sh`: an ECDSA P-256 CA (reused across runs) and a 90-day server
+  certificate for `localhost`, `127.0.0.1` and the Service names, written to
+  `secrets/tls/` (gitignored), and the Secret.
+- The probes use `scheme: HTTPS`; the port is named `https`.
+- **Tests:** a real TLS listener: TLS 1.3 with the CA, an untrusted client refused,
+  plain HTTP gets 400, TLS 1.1 refused, a certificate swap seen by the next connection, a
+  broken pair ignored, fail-fast at startup.
+
+| Check | Result on the kind cluster |
+|---|---|
+| `curl --cacert secrets/tls/ca.crt https://localhost:18080/v1/completions …` | 200 (curl negotiated HTTP/2) |
+| `curl http://localhost:18080/…` | **400** "Client sent an HTTP request to an HTTPS server." from net/http; nothing served |
+| `curl https://…` without `--cacert` | refused by curl (exit 60, unknown CA) |
+| `openssl s_client` | `TLSv1.3`, `TLS_AES_128_GCM_SHA256`, verify return code 0 |
+
+**Prediction "no measurable latency change after the first request": held.**
+- **A new connection:** 11 ms handshake at p50 (max 25 ms); 14 ms for a whole `/healthz`.
+- **A reused connection:** later requests take 1.6 ms at p50.
+
+The handshake happens before the gateway's span starts, so Jaeger doesn't show it. Clients
+that reuse connections pay it once; against seconds of generation it doesn't matter
+either way.
+
 ### 8.5 (optional) — Kubernetes Gateway API in front
 - An implementation such as Envoy Gateway; a `Gateway` + `HTTPRoute` to our gateway
   Service; TLS moves there; our gateway keeps auth, limits and validation.
 - Decided after 8.4, depending on laptop memory and interest. Recorded either way.
+
+**Decision (2026-12-06): skipped.** The first release does not need Envoy Gateway. Our
+gateway already terminates TLS (8.4) and does auth, limits and validation. A Gateway
+API controller would add a controller, a proxy and third-party images to a
+memory-limited laptop, and it would move TLS out of the gateway that 8.4 just put it in.
+Nothing in the release depends on it. It is listed as deferred in `project_2.md` §10.2.
 
 ---
 
@@ -307,3 +424,10 @@ a misleading worker log line, and slow first requests on a cold model.
 | 2026-12-06 | `max_tokens` limit is a gateway flag, set to the workers' `--max-tokens` (128) | the edge must not accept what the workers silently cap |
 | 2026-12-06 | Frontend reports `Unavailable`, not `ResourceExhausted`, when no attempt reached a busy worker | "busy, retry later" was wrong with no workers at all |
 | 2026-12-06 | Gateway readiness does not depend on the frontend | a restart gave ~15s of refused connections instead of JSON 503s |
+| 2026-12-06 | Keys are looked up by SHA-256 with no extra constant-time compare (D4 said both) | the map compares hashes, and an attacker can't choose a key whose hash has chosen leading bytes, so a timing leak there tells them nothing; plain SHA-256, not bcrypt, because keys are 256-bit random |
+| 2026-12-06 | `scripts/api-keys.sh` applies the Secret; no Kustomize `secretGenerator` | the generator's hash suffix would restart the gateway on every key change |
+| 2026-12-06 | Every key states its three limits; no defaults | a key's limits are always visible in the file |
+| 2026-12-06 | The token quota reserves `max_tokens`, then settles to the real count | check-then-charge lets concurrent requests overshoot |
+| 2026-12-06 | A failed key or certificate reload keeps the last good one and logs once per distinct error | a broken edit must neither lock everyone out nor spam the log every 10s |
+| 2026-12-06 | 8.3 and 8.4 shipped as one image, v0.8.4 | the v0.8.3 build already contained the TLS code |
+| 2026-12-06 | 8.5 (Kubernetes Gateway API / Envoy Gateway) skipped; Phase 8 complete | the first release doesn't need it: TLS, auth and limits are already in our gateway, and it would add a controller, a proxy and third-party images to the laptop |
