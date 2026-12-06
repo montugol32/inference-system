@@ -18,7 +18,6 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -155,7 +154,7 @@ func TestTraceStartsAtGateway(t *testing.T) {
 
 func TestProbesNotTraced(t *testing.T) {
 	rec := recordSpans(t)
-	g := &gateway{connState: func() connectivity.State { return connectivity.Ready }}
+	g := &gateway{}
 	for _, path := range []string{"/healthz", "/readyz"} {
 		g.routes().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
 	}

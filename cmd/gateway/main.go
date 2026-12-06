@@ -22,10 +22,13 @@ import (
 )
 
 var (
-	port         = flag.Int("port", 8443, "HTTP port of the public API")
-	metricsPort  = flag.Int("metrics-port", 9100, "HTTP port serving /metrics (kept off the public port)")
-	target       = flag.String("target", "dns:///localhost:8080", "gRPC target of the frontend (Kubernetes: dns:///frontend:8080)")
-	drainTimeout = flag.Duration("drain-timeout", 30*time.Second, "Max time to finish in-flight requests on shutdown")
+	port        = flag.Int("port", 8443, "HTTP port of the public API")
+	metricsPort = flag.Int("metrics-port", 9100, "HTTP port serving /metrics (kept off the public port)")
+	target      = flag.String("target", "dns:///localhost:8080", "gRPC target of the frontend (Kubernetes: dns:///frontend:8080)")
+	// Must match the workers' --max-tokens (128 in k8s/base/deployment.yaml), or
+	// the workers silently cap what the edge accepted.
+	maxTokensLimit = flag.Int("max-tokens-limit", 512, "Largest max_tokens a request may ask for; set to the workers' --max-tokens")
+	drainTimeout   = flag.Duration("drain-timeout", 30*time.Second, "Max time to finish in-flight requests on shutdown")
 )
 
 // frontendDialOptions are the options for the connection to the frontend;
@@ -43,6 +46,9 @@ func frontendDialOptions() []grpc.DialOption {
 func main() {
 	flag.Parse()
 	logging.Setup("gateway")
+	if *maxTokensLimit < 1 {
+		logging.Fatal("--max-tokens-limit must be at least 1", "max_tokens_limit", *maxTokensLimit)
+	}
 	shutdownTracing := tracing.Setup(context.Background(), "gateway")
 
 	conn, err := grpc.NewClient(*target, frontendDialOptions()...)
@@ -55,7 +61,7 @@ func main() {
 	m := metrics.NewGatewayMetrics()
 	metricsSrv := metrics.Serve(fmt.Sprintf(":%d", *metricsPort), m.Registry())
 
-	g := &gateway{client: pb.NewInferenceServiceClient(conn), connState: conn.GetState, metrics: m}
+	g := &gateway{client: pb.NewInferenceServiceClient(conn), metrics: m, maxTokensLimit: *maxTokensLimit}
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", *port),
@@ -87,7 +93,8 @@ func main() {
 		}
 	}()
 
-	slog.Info("gateway listening", "port", *port, "metrics_port", *metricsPort, "target", *target)
+	slog.Info("gateway listening", "port", *port, "metrics_port", *metricsPort, "target", *target,
+		"max_tokens_limit", *maxTokensLimit)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		logging.Fatal("failed to serve", "error", err)
 	}

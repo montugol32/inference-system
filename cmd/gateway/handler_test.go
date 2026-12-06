@@ -15,7 +15,6 @@ import (
 	pb "github.com/montugol32/inference-system/proto/inference"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -47,6 +46,13 @@ func (f *fakeFrontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb
 // real gRPC, real status codes and deadlines, no ports.
 func newTestGateway(t *testing.T, f *fakeFrontend) *gateway {
 	t.Helper()
+	g, _ := newTestGatewayWithStop(t, f)
+	return g
+}
+
+// newTestGatewayWithStop also returns a function that stops the fake frontend.
+func newTestGatewayWithStop(t *testing.T, f *fakeFrontend) (*gateway, func()) {
+	t.Helper()
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	pb.RegisterInferenceServiceServer(srv, f)
@@ -59,8 +65,8 @@ func newTestGateway(t *testing.T, f *fakeFrontend) *gateway {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return &gateway{client: pb.NewInferenceServiceClient(conn), connState: conn.GetState,
-		metrics: metrics.NewGatewayMetrics()}
+	return &gateway{client: pb.NewInferenceServiceClient(conn), metrics: metrics.NewGatewayMetrics(),
+		maxTokensLimit: 512}, srv.Stop
 }
 
 func post(t *testing.T, g *gateway, ctx context.Context, body string) *httptest.ResponseRecorder {
@@ -202,24 +208,47 @@ func TestMethodNotAllowed(t *testing.T) {
 	}
 }
 
-func TestReadyz(t *testing.T) {
-	tests := []struct {
-		state connectivity.State
-		want  int
-	}{
-		{connectivity.Ready, 200},
-		{connectivity.Idle, 200},
-		{connectivity.Connecting, 503},
-		{connectivity.TransientFailure, 503},
-		{connectivity.Shutdown, 503},
+// Regression (Phase 8.1 step 7): readiness must not follow the frontend. With the
+// frontend gone, an unready gateway made clients get "connection refused"
+// instead of a JSON 503.
+func TestReadyzIgnoresFrontend(t *testing.T) {
+	f := &fakeFrontend{predict: func(context.Context, *pb.PredictRequest) (*pb.PredictResponce, error) {
+		return &pb.PredictResponce{}, nil
+	}}
+	g, stopFrontend := newTestGatewayWithStop(t, f)
+	stopFrontend() // the frontend goes away
+
+	rec := httptest.NewRecorder()
+	g.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/readyz with the frontend down: want 200, got %d", rec.Code)
 	}
-	for _, tt := range tests {
-		g := &gateway{connState: func() connectivity.State { return tt.state }}
-		rec := httptest.NewRecorder()
-		g.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-		if rec.Code != tt.want {
-			t.Errorf("%v: want %d, got %d", tt.state, tt.want, rec.Code)
-		}
+	// ...and the API still answers, with a JSON 503 rather than no connection.
+	api := post(t, g, context.Background(), validBody)
+	if api.Code != http.StatusServiceUnavailable {
+		t.Fatalf("API with the frontend down: want 503, got %d: %s", api.Code, api.Body)
+	}
+}
+
+// Regression (Phase 8.1 step 7): the edge enforces --max-tokens-limit, so a
+// request the workers would silently cap is rejected with a clear 400 instead.
+func TestMaxTokensLimitEnforced(t *testing.T) {
+	f := &fakeFrontend{predict: func(_ context.Context, req *pb.PredictRequest) (*pb.PredictResponce, error) {
+		return &pb.PredictResponce{TokensGenerated: req.MaxTokens}, nil
+	}}
+	g := newTestGateway(t, f)
+	g.maxTokensLimit = 128
+
+	over := post(t, g, context.Background(), `{"model":"tinyllama","prompt":"Hi","max_tokens":300}`)
+	if over.Code != http.StatusBadRequest || !strings.Contains(over.Body.String(), "max_tokens must be 1-128") {
+		t.Fatalf("max_tokens 300 with limit 128: want 400 naming 1-128, got %d: %s", over.Code, over.Body)
+	}
+	if f.calls != 0 {
+		t.Fatalf("a request over the limit reached the frontend (%d calls)", f.calls)
+	}
+	at := post(t, g, context.Background(), `{"model":"tinyllama","prompt":"Hi","max_tokens":128}`)
+	if at.Code != http.StatusOK || f.last.MaxTokens != 128 {
+		t.Fatalf("max_tokens 128 with limit 128: want 200 forwarding 128, got %d (forwarded %d)", at.Code, f.last.MaxTokens)
 	}
 }
 

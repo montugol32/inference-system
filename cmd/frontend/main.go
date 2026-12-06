@@ -87,6 +87,9 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 	defer cancel()
 
 	var lastErr error
+	// Whether any attempt reached a worker that was busy. Without one, every
+	// attempt found no worker at all: that is "unavailable", not "overloaded".
+	sawBusy := false
 	for i := 0; i < *maxAttempts; i++ {
 		if ctx.Err() != nil {
 			f.metrics.Requests.WithLabelValues("cancelled").Inc()
@@ -120,13 +123,25 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 			return nil, err
 		}
 
+		if code == codes.ResourceExhausted {
+			sawBusy = true
+		}
 		f.metrics.Retries.Inc()
 		log.WarnContext(ctx, "worker shed request, trying next",
 			"peer", addr, "code", code.String(), "attempt", i+1, "max_attempts", *maxAttempts)
 	}
 
-	// Every worker shed the request: the whole pool is saturated, so tell the
-	// client to back off rather than reporting a per-worker error.
+	// Every attempt failed. If any reached a busy worker, the pool is saturated:
+	// ResourceExhausted tells the client to back off. If none did, no worker was
+	// reachable at all: Unavailable. Before Phase 8.1 step 7 both were reported
+	// as ResourceExhausted, so the gateway told clients "busy, retry later" when
+	// there were no workers.
+	if !sawBusy {
+		f.metrics.Requests.WithLabelValues("unavailable").Inc()
+		log.WarnContext(ctx, "no worker available, rejecting", "max_attempts", *maxAttempts)
+		return nil, status.Errorf(codes.Unavailable,
+			"no worker available after %d attempts, last error: %v", *maxAttempts, lastErr)
+	}
 	f.metrics.Requests.WithLabelValues("exhausted").Inc()
 	log.WarnContext(ctx, "all attempts shed, rejecting", "max_attempts", *maxAttempts)
 	return nil, status.Errorf(codes.ResourceExhausted,

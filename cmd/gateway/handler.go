@@ -15,14 +15,14 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 )
 
 type gateway struct {
-	client    pb.InferenceServiceClient
-	connState func() connectivity.State
-	metrics   *metrics.GatewayMetrics
+	client  pb.InferenceServiceClient
+	metrics *metrics.GatewayMetrics
+	// maxTokensLimit is --max-tokens-limit: the largest max_tokens accepted.
+	maxTokensLimit int
 }
 
 type completionResponse struct {
@@ -63,7 +63,7 @@ func (g *gateway) completions(w http.ResponseWriter, r *http.Request) {
 	req, rerr := decodeRequest(w, r)
 	if rerr == nil {
 		var v *validRequest
-		if v, rerr = validate(req); rerr == nil {
+		if v, rerr = validate(req, g.maxTokensLimit); rerr == nil {
 			g.forward(w, r, v, reqID, start, log)
 			return
 		}
@@ -138,13 +138,15 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// readyz: this gateway can serve. It deliberately does not check the frontend
+// (Phase 8.1 step 7): when the frontend restarted, an unready gateway left the
+// Service with no endpoints, and clients got "connection refused" for ~15s
+// instead of a JSON 503. Taking a gateway out of rotation only helps if another
+// one could do better, and every gateway shares the same frontend. Frontend
+// trouble shows up as 503s in gateway_requests_total and the logs instead.
+// Later checks of the gateway's own state (API keys loaded, 8.2) belong here.
 func (g *gateway) readyz(w http.ResponseWriter, _ *http.Request) {
-	switch s := g.connState(); s {
-	case connectivity.Ready, connectivity.Idle:
-		w.WriteHeader(http.StatusOK)
-	default:
-		http.Error(w, "frontend connection "+s.String(), http.StatusServiceUnavailable)
-	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func newRequestID() string {

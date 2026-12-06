@@ -49,7 +49,7 @@ func TestValidate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := validate(&tt.req)
+			got, err := validate(&tt.req, 512)
 			if tt.wantReason != "" {
 				if err == nil {
 					t.Fatalf("want error %q, got valid %+v", tt.wantReason, got)
@@ -64,6 +64,41 @@ func TestValidate(t *testing.T) {
 			}
 			if got.MaxTokens != tt.wantTokens || got.Timeout != tt.wantTO {
 				t.Fatalf("want max_tokens=%d timeout=%v, got %d %v", tt.wantTokens, tt.wantTO, got.MaxTokens, got.Timeout)
+			}
+		})
+	}
+}
+
+// Regression (Phase 8.1 step 7): the limit comes from --max-tokens-limit, not a
+// constant, and the default never exceeds it.
+func TestValidateMaxTokensLimit(t *testing.T) {
+	base := func(mt *int) *completionRequest {
+		return &completionRequest{Model: "tinyllama", Prompt: "Hi", MaxTokens: mt}
+	}
+	tests := []struct {
+		name       string
+		limit      int
+		maxTokens  *int
+		wantTokens int32  // when valid
+		wantErr    string // message, when invalid
+	}{
+		{"at limit 128", 128, ptr(128), 128, ""},
+		{"over limit 128", 128, ptr(129), 0, "max_tokens must be 1-128 (got 129)"},
+		{"300 with limit 128", 128, ptr(300), 0, "max_tokens must be 1-128 (got 300)"},
+		{"default under a high limit", 512, nil, 128, ""},
+		{"default lowered to a small limit", 64, nil, 64, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := validate(base(tt.maxTokens), tt.limit)
+			if tt.wantErr != "" {
+				if err == nil || err.Message != tt.wantErr || err.Reason != "max_tokens" {
+					t.Fatalf("want error %q, got %+v (valid %+v)", tt.wantErr, err, got)
+				}
+				return
+			}
+			if err != nil || got.MaxTokens != tt.wantTokens {
+				t.Fatalf("want max_tokens %d, got %+v err %+v", tt.wantTokens, got, err)
 			}
 		})
 	}

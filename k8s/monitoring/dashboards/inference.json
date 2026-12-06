@@ -42,7 +42,7 @@
     {
       "type": "timeseries",
       "title": "Requests/s by outcome",
-      "description": "Completed client requests per second, by terminal outcome (frontend_requests_total). ok / error / exhausted (every worker shed) / cancelled.",
+      "description": "Completed client requests per second, by terminal outcome (frontend_requests_total). ok / error / exhausted (every worker shed) / unavailable (no worker reachable) / cancelled.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

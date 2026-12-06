@@ -34,12 +34,18 @@ spec:
             # The frontend Service is a plain ClusterIP (one virtual IP): one
             # connection is enough; balancing across workers is the frontend's job.
             - "dns:///frontend:8080"
+            # Must equal the workers' --max-tokens (k8s/base/deployment.yaml), or
+            # the workers silently cap what the gateway accepted.
+            - "--max-tokens-limit"
+            - "128"
           ports:
             - name: http
               containerPort: 8443
             - name: metrics
               containerPort: 9100
-          readinessProbe:      # can reach the frontend
+          # Readiness does not follow the frontend (Phase 8.1 step 7): an unready
+          # gateway meant "connection refused" instead of a JSON 503.
+          readinessProbe:      # this gateway can serve
             httpGet:
               path: /readyz
               port: http

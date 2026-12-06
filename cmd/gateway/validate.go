@@ -16,8 +16,7 @@ const (
 	maxBodyBytes     = 64 << 10 // 64 KiB: a full 8000-char prompt is far below this
 	maxPromptChars   = 8000     // characters, not tokens: no tokenizer at the edge
 	supportedModel   = "tinyllama"
-	defaultMaxTokens = 128
-	maxMaxTokens     = 512 // the worker's --max-tokens; it caps anyway, the edge says so clearly
+	defaultMaxTokens = 128 // lowered to the limit when --max-tokens-limit is smaller
 	defaultTimeoutMs = 60_000
 	minTimeoutMs     = 1_000
 	maxTimeoutMs     = 90_000 // the frontend's --request-timeout
@@ -99,8 +98,10 @@ func decodeRequest(w http.ResponseWriter, r *http.Request) (*completionRequest, 
 }
 
 // validate checks field values and applies defaults. It returns the first
-// error, naming the field.
-func validate(req *completionRequest) (*validRequest, *requestError) {
+// error, naming the field. maxTokensLimit is --max-tokens-limit: it must match
+// the workers' --max-tokens, or the worker silently caps what the edge accepted
+// (Phase 8.1 step 7: the edge allowed 512 while the workers ran with 128).
+func validate(req *completionRequest, maxTokensLimit int) (*validRequest, *requestError) {
 	if req.Model == "" {
 		return nil, badRequest("model", "model is required (supported: %s)", supportedModel)
 	}
@@ -116,11 +117,11 @@ func validate(req *completionRequest) (*validRequest, *requestError) {
 		return nil, badRequest("prompt_too_long", "prompt must be at most %d characters (got %d)", maxPromptChars, n)
 	}
 
-	maxTokens := defaultMaxTokens
+	maxTokens := min(defaultMaxTokens, maxTokensLimit)
 	if req.MaxTokens != nil {
 		maxTokens = *req.MaxTokens
-		if maxTokens < 1 || maxTokens > maxMaxTokens {
-			return nil, badRequest("max_tokens", "max_tokens must be 1-%d (got %d)", maxMaxTokens, maxTokens)
+		if maxTokens < 1 || maxTokens > maxTokensLimit {
+			return nil, badRequest("max_tokens", "max_tokens must be 1-%d (got %d)", maxTokensLimit, maxTokens)
 		}
 	}
 

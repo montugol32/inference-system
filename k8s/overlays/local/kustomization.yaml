@@ -12,9 +12,9 @@ images:
   - name: inference-worker
     newTag: v0.8.0
   - name: inference-frontend
-    newTag: v0.7.4   # not rebuilt for Phase 8: passes max_tokens on as an unknown field
-  - name: inference-gateway
     newTag: v0.8.0
+  - name: inference-gateway
+    newTag: v0.8.1
 
 patches:
   - path: model-hostpath.yaml
