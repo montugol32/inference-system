@@ -99,8 +99,7 @@ func decodeRequest(w http.ResponseWriter, r *http.Request) (*completionRequest, 
 
 // validate checks field values and applies defaults. It returns the first
 // error, naming the field. maxTokensLimit is --max-tokens-limit: it must match
-// the workers' --max-tokens, or the worker silently caps what the edge accepted
-// (Phase 8.1 step 7: the edge allowed 512 while the workers ran with 128).
+// the workers' --max-tokens, or the worker silently caps what the edge accepted.
 func validate(req *completionRequest, maxTokensLimit int) (*validRequest, *requestError) {
 	if req.Model == "" {
 		return nil, badRequest("model", "model is required (supported: %s)", supportedModel)

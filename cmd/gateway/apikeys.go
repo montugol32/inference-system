@@ -16,31 +16,21 @@ import (
 	"time"
 )
 
-// API keys (Phase 8.2, D4).
-//
-// The gateway never holds a plaintext key. keys.json (mounted from the Secret
-// gateway-api-keys) lists each key's id and the SHA-256 of the key:
+// API keys (Phase 8.2, D4). The gateway never holds a plaintext key: keys.json,
+// from the Secret gateway-api-keys, lists each key's id, SHA-256 and limits
+// (required, no defaults):
 //
 //	{"keys": [{"id": "dev-1", "sha256": "3f9a…(64 hex digits)",
 //	           "requests_per_minute": 60, "burst": 10, "tokens_per_day": 100000}]}
 //
-// Every key states its limits (8.3); there are no defaults, so a key's limits
-// are always visible in the file.
-//
-// A request's key is hashed and looked up in a map by hash. Plain SHA-256 is
-// enough because keys are 32 random bytes: nobody can guess a 256-bit value,
-// however fast the hash. (bcrypt's slowness protects low-entropy passwords; here
-// it would only add milliseconds per request.) The lookup needs no separate
-// constant-time compare: the map compares hashes, and an attacker cannot choose
-// a key whose hash starts with chosen bytes, so timing reveals nothing usable
-// about a valid key.
+// Keys are 32 random bytes, so plain SHA-256 is enough (bcrypt protects
+// low-entropy passwords). Lookup is by hash, so no constant-time compare is
+// needed: an attacker cannot choose a key whose hash has chosen leading bytes.
 
-// keyPrefix marks our keys, so a leaked one is recognisable (secret scanners,
-// grep). The script generates keys as keyPrefix + 64 hex digits.
+// keyPrefix makes a leaked key recognisable (secret scanners, grep).
 const keyPrefix = "isk_"
 
-// keyFile is the format of keys.json. Parsing is strict: an unknown field (a
-// typo) fails the load instead of being silently ignored.
+// keyFile is keys.json. Parsing is strict: a typo'd field fails the load.
 type keyFile struct {
 	Keys []keyEntry `json:"keys"`
 }
@@ -76,7 +66,6 @@ func (s *keySet) ids() []string {
 	return ids
 }
 
-// parseKeys validates and indexes keys.json.
 func parseKeys(data []byte) (*keySet, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -138,24 +127,18 @@ func validKeyID(id string) bool {
 // refuses it as a real id.
 const keyIDNone = "none"
 
-// keyStore holds the current key set and reloads it from path.
-//
-// The Secret is mounted as a directory (never with subPath: a subPath mount is
-// never updated in a running pod). The kubelet updates it by writing a new
-// timestamped directory and swapping the ..data symlink, so keys.json always
-// points at a complete file. The store re-reads the path on every reload and
-// never keeps the file open, so it follows the swap.
+// keyStore holds the current key set and reloads it from path. The Secret is
+// mounted as a directory, never with subPath (never updated); the kubelet swaps
+// a ..data symlink, and re-reading the path on each reload follows the swap.
 type keyStore struct {
 	path    string
 	current atomic.Pointer[keySet]
-	// onReload is called after every reload attempt (nil error: success), for
-	// metrics. May be nil.
+	// onReload, if set, sees every reload attempt (for metrics).
 	onReload func(s *keySet, err error)
 	lastErr  string // last reload error logged; a file that stays broken logs once
 }
 
-// newKeyStore loads path once. A missing or invalid file at startup is an
-// error: the gateway must not start without keys (fail fast).
+// newKeyStore loads path once; the gateway must not start without keys.
 func newKeyStore(path string, onReload func(*keySet, error)) (*keyStore, error) {
 	ks := &keyStore{path: path, onReload: onReload}
 	s, err := ks.read()
@@ -183,8 +166,8 @@ func (ks *keyStore) read() (*keySet, error) {
 
 func (ks *keyStore) lookup(key string) *apiKey { return ks.current.Load().lookup(key) }
 
-// reload re-reads the file. On error the last good set stays in place: a broken
-// edit must neither lock every client out nor let anyone in.
+// reload re-reads the file. On error the last good set stays: a broken edit
+// must neither lock every client out nor let anyone in.
 func (ks *keyStore) reload() error {
 	s, err := ks.read()
 	if err == nil {
@@ -197,8 +180,7 @@ func (ks *keyStore) reload() error {
 			ks.lastErr = ""
 		}
 	} else if err.Error() != ks.lastErr {
-		// Every failure is counted (gateway_api_keys_reload_errors_total); the
-		// log says it once instead of every interval.
+		// Counted every time (metrics), logged once.
 		slog.Error("api keys reload failed; keeping the previous keys", "error", err)
 		ks.lastErr = err.Error()
 	}
@@ -208,7 +190,6 @@ func (ks *keyStore) reload() error {
 	return err
 }
 
-// run reloads every interval until ctx ends.
 func (ks *keyStore) run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()

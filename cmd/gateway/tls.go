@@ -11,12 +11,9 @@ import (
 )
 
 // TLS at the edge (Phase 8.4, D6). The certificate comes from the Secret
-// gateway-tls, mounted as a directory like the API keys, and is re-read on the
-// same schedule: a renewed certificate is picked up without a restart. New
-// connections get the new certificate; open ones keep theirs.
-//
-// Only the public port is TLS. The metrics port and the gRPC connection to the
-// frontend stay plaintext inside the cluster (mTLS there is out of scope).
+// gateway-tls and is re-read like the API keys, so a renewal needs no restart.
+// Only the public port is TLS; metrics and gRPC to the frontend stay plaintext
+// inside the cluster.
 
 type certReloader struct {
 	certFile, keyFile string
@@ -25,8 +22,7 @@ type certReloader struct {
 	lastErr           string       // last reload error logged (reloads run in one goroutine)
 }
 
-// newCertReloader loads the pair once; a missing or invalid pair is an error
-// (the gateway must not start without its certificate).
+// newCertReloader loads the pair once; the gateway must not start without it.
 func newCertReloader(certFile, keyFile string) (*certReloader, error) {
 	c := &certReloader{certFile: certFile, keyFile: keyFile}
 	if err := c.reload(); err != nil {

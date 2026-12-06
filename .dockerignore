@@ -25,3 +25,7 @@ ml/models/
 # Stale protoc output from a run without paths=source_relative; the real
 # generated code lives in proto/.
 github.com/
+
+# Local credentials (scripts/api-keys.sh, scripts/make-dev-certs.sh): never in a
+# build context, not even the builder stage.
+secrets/

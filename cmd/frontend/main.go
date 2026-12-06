@@ -133,9 +133,7 @@ func (f *Frontend) Predict(ctx context.Context, req *pb.PredictRequest) (*pb.Pre
 
 	// Every attempt failed. If any reached a busy worker, the pool is saturated:
 	// ResourceExhausted tells the client to back off. If none did, no worker was
-	// reachable at all: Unavailable. Before Phase 8.1 step 7 both were reported
-	// as ResourceExhausted, so the gateway told clients "busy, retry later" when
-	// there were no workers.
+	// reachable at all: Unavailable.
 	if !sawBusy {
 		f.metrics.Requests.WithLabelValues("unavailable").Inc()
 		log.WarnContext(ctx, "no worker available, rejecting", "max_attempts", *maxAttempts)

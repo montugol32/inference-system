@@ -27,15 +27,12 @@ var (
 	target      = flag.String("target", "dns:///localhost:8080", "gRPC target of the frontend (Kubernetes: dns:///frontend:8080)")
 	// Must match the workers' --max-tokens (128 in k8s/base/deployment.yaml), or
 	// the workers silently cap what the edge accepted.
-	maxTokensLimit = flag.Int("max-tokens-limit", 512, "Largest max_tokens a request may ask for; set to the workers' --max-tokens")
-	drainTimeout   = flag.Duration("drain-timeout", 30*time.Second, "Max time to finish in-flight requests on shutdown")
-	// The Secret gateway-api-keys, mounted as a directory (never subPath, which
-	// is never updated): see apikeys.go.
+	maxTokensLimit  = flag.Int("max-tokens-limit", 512, "Largest max_tokens a request may ask for; set to the workers' --max-tokens")
+	drainTimeout    = flag.Duration("drain-timeout", 30*time.Second, "Max time to finish in-flight requests on shutdown")
 	apiKeysFile     = flag.String("api-keys-file", "/etc/gateway/keys/keys.json", "API key file (ids and SHA-256 hashes, never keys)")
 	apiKeysInterval = flag.Duration("api-keys-reload-interval", 10*time.Second, "How often the API key file and the TLS certificate are re-read")
-	// The Secret gateway-tls (type kubernetes.io/tls), mounted as a directory.
-	tlsCert = flag.String("tls-cert", "/etc/gateway/tls/tls.crt", "TLS certificate (PEM, leaf first)")
-	tlsKey  = flag.String("tls-key", "/etc/gateway/tls/tls.key", "TLS private key (PEM)")
+	tlsCert         = flag.String("tls-cert", "/etc/gateway/tls/tls.crt", "TLS certificate (PEM, leaf first)")
+	tlsKey          = flag.String("tls-key", "/etc/gateway/tls/tls.key", "TLS private key (PEM)")
 )
 
 // frontendDialOptions are the options for the connection to the frontend;
@@ -121,7 +118,7 @@ func main() {
 	slog.Info("gateway listening (HTTPS)", "port", *port, "metrics_port", *metricsPort, "target", *target,
 		"max_tokens_limit", *maxTokensLimit, "api_keys", len(keys.current.Load().byHash),
 		"api_keys_file", *apiKeysFile)
-	// HTTPS only (D6): the certificate comes from TLSConfig, so no file names here.
+	// HTTPS only (D6); the certificate comes from TLSConfig.
 	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		logging.Fatal("failed to serve", "error", err)
 	}

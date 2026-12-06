@@ -59,10 +59,19 @@ A horizontally-scalable ML inference system with Go services for orchestration a
 ### 2.1 High-Level Architecture
 
 ```text
-Client (Go test client / curl)
-        │
-        │ gRPC Predict
-        ▼
+Client (curl, any HTTP client)             Go test client (Compose: straight to the frontend)
+        │ HTTPS POST /v1/completions                │ gRPC Predict
+        │ Authorization: Bearer isk_…               │
+        ▼                                           │
+┌────────────────────────────────────────────┐      │
+│   Gateway  :8443 HTTPS (metrics :9100)     │      │   Kubernetes only (Phase 8);
+│   - API key → request rate → validation    │      │   host port 18080 on kind
+│     → daily token quota (401/429/400)      │      │
+│   - TLS, request ids, D7 error mapping     │      │
+│   - traces start here                      │      │
+└──────────────────┬─────────────────────────┘      │
+                   │ gRPC Predict (plaintext, in-cluster)
+                   ▼◄───────────────────────────────┘
 ┌────────────────────────────────────────────┐
 │   Frontend  :8080      (metrics :9100)     │
 │   - Resolves workers via DNS (--target)    │
@@ -94,6 +103,10 @@ Client (Go test client / curl)
 ```
 
 **1:1 mapping:** each Go worker is permanently paired to one Python ML service. They share no state with other pairs.
+
+**The edge (Phase 8):** on Kubernetes the gateway is the only public entry point
+(§4.8); the frontend is ClusterIP only. Docker Compose runs the internal stack without
+a gateway, reached with the gRPC client.
 
 **Resilience layer (Phase 4):** workers shed load instead of queueing unboundedly, and
 the frontend routes around shed load instead of failing the client outright.
@@ -156,7 +169,13 @@ ml-service sidecar starts
 ### 2.4 Current Request Lifecycle
 
 ```text
-1.  Client sends Predict(request_id, input_text) to frontend
+0.  (Kubernetes) Client sends POST /v1/completions over HTTPS to the gateway. The
+    gateway authenticates the key (401), takes one request from the key's bucket
+    (429), validates (400/413), reserves max_tokens from the key's daily quota (429),
+    then calls the frontend's Predict with its own request id and timeout_ms as the
+    deadline. After the answer it charges the real tokens_generated and maps errors
+    to HTTP statuses (D7).
+1.  Client (or gateway) sends Predict(request_id, input_text, max_tokens) to frontend
 2.  Frontend wraps the call in ONE shared deadline (--request-timeout, 90s default)
 3.  Frontend calls Predict on its single gRPC client; round_robin picks the next
     connected worker (the frontend learns which one via grpc.Peer)
@@ -265,7 +284,7 @@ inference-system/
 │       └── tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf   # mounted as volume in compose
 │
 ├── k8s/
-│   ├── kind-cluster.yaml           # kind's own config (not applied): 1 control-plane +
+│   ├── kind-cluster.yaml           # template for scripts/kind-up.sh (not applied): 1 control-plane +
 │   │                               #   2 workers, /models mount, 30080→18080
 │   ├── base/                       # environment-independent (§9.22); not deployable alone
 │   │   ├── kustomization.yaml
@@ -286,13 +305,16 @@ inference-system/
 │       └── prometheus-adapter-values.yaml  # Helm values: one rule → worker_queue_depth
 │
 ├── scripts/
+│   ├── kind-up.sh                  # creates the kind cluster, mounting this checkout's ml/models
 │   ├── api-keys.sh                 # add|limits|revoke|list API keys → Secret gateway-api-keys
-│   └── make-dev-certs.sh           # dev CA + server certificate → Secret gateway-tls
+│   ├── make-dev-certs.sh           # dev CA + server certificate → Secret gateway-tls
+│   └── integration-test.sh         # 30 end-to-end checks against kind (make integration-test)
 ├── secrets/                        # local key hashes and dev certificates (gitignored)
 ├── bin/                            # built binaries (gitignored)
 ├── docker-compose.yml              # full 7-service stack
 ├── Makefile
-├── README.md
+├── README.md                       # quick start, API, limitations
+├── BENCHMARKS.md                   # every measured number, with environment and method
 ├── project.md                      # original aspirational architecture doc
 └── project_2.md                    # this file — current reality doc
 ```
@@ -473,7 +495,9 @@ OpenTelemetry in all three services, exported to Jaeger
 OTLP/gRPC on 4317 for the Go services, OTLP/HTTP on 4318 for Python.
 
 ```
-frontend  Predict (server, tagged request_id)
+gateway   POST /v1/completions (server, tagged request_id, key_id, tokens)
+gateway     Predict (client) ─ traceparent header ─▶
+frontend      Predict (server, tagged request_id)
 frontend    Predict (client) ─ traceparent header ─▶
 worker        Predict (server)
 worker          queue.wait            enqueue → dequeue
@@ -843,7 +867,7 @@ cluster would start:
 **Bring it up:**
 
 ```bash
-kind create cluster --config k8s/kind-cluster.yaml    # ~90s once the node image is cached
+scripts/kind-up.sh      # kind create cluster with this checkout's ml/models; ~90s once the node image is cached
 
 # kind nodes have their own containerd and cannot see host images: build, then load.
 # Versioned tags only, never :latest — new code gets a new tag.
@@ -1711,14 +1735,15 @@ them, and a failed reload keeps the last good ones (8.2, 8.4).
 - Router service (no model-aware selection)
 - Shared (multi-replica) rate limits; the gateway runs 1 replica (D5)
 - Kubernetes Gateway API in front of the gateway (8.5, skipped for the first release)
-- Streaming responses
+- Streaming responses; OpenAI API compatibility; more than one model
+- OAuth/JWT and user accounts; mTLS between services; per-IP limits
 - Pre/post-processing (`PreproccessMs`/`PostprocessMs` always report 0)
 
 **Deliberately not built:** dynamic batcher — cancelled, see §9.8.
 
 ### 10.3 Immediate Next Action
 ```
-Phase 8 is complete (8.5 skipped). Next: release preparation.
+Phase 8 is complete (8.5 skipped). Release preparation: RELEASE_CHECKLIST.md.
 Also open:
 - M4–M5: vLLM on Kubernetes with a GPU (needs a rented GPU VM for a few hours)
 - Small gaps from Phase 7: grpc.health.v1 in the ML service (liveness restart of a
@@ -1745,6 +1770,31 @@ Found while testing the gateway; none is caused by it, and none is fixed yet.
 4. **Slow first requests on a cold model.** 26 s for 1 token after ~48 idle minutes, and
    54 s for 8 tokens on freshly started workers (warm: 0.1–1.5 s). Consistent with the
    page-cache and Windows-paging caveat in §6.5; affects any timing taken first.
+
+### 10.5 Release Limitations (first release, 2026-12-06)
+
+Accepted for the first release; each is a design limit, not a bug.
+
+1. **Limits live in the gateway's memory.** A restart or rollout resets every key's
+   request bucket and daily token count, and N replicas would give a key N× its limits.
+   The manifest runs 1 replica. Shared limits need a store such as Redis.
+2. **Limits are kept per key id for the UTC day,** even after the key is revoked: a key
+   re-issued under the same id continues that day's count (intended for rotation).
+3. **The token quota refunds failed requests in full,** including 504 (timeout) and 499
+   (client gone), although the model may have generated for them (up to ~4.4 s after a
+   cancel, §10.4 item 2). The request rate bounds how much this can be used.
+4. **Unauthenticated requests are not rate-limited;** each costs one SHA-256. No per-IP
+   limits.
+5. **Key and certificate changes take ~1 minute** (59–77 s measured): the kubelet
+   rewrites a mounted Secret only at its periodic pod sync.
+6. **Development credentials:** a self-signed CA (`scripts/make-dev-certs.sh`, keys
+   unencrypted in `secrets/tls/`), keys managed in a local file. No cert-manager, no
+   external secret store.
+7. **Plaintext inside the cluster:** gateway → frontend → worker → ML, and every metrics
+   port.
+8. **The kind setup is single-machine:** images are loaded with `kind load`, not pulled
+   from a registry; containers run as root with no `securityContext`; base images use
+   `alpine:latest`.
 
 ---
 

@@ -9,14 +9,12 @@ import (
 )
 
 // Per-key limits (Phase 8.3, D5): requests per minute (a token bucket) and
-// generated tokens per UTC day. The state lives in this process's memory: with
-// N gateway replicas a key gets N× its limits (recorded in PHASE8_PLAN.md).
+// generated tokens per UTC day, in this process's memory (N replicas would give
+// a key N× its limits; a restart resets them).
 //
-// The token quota uses a reservation: before forwarding, max_tokens is reserved
-// out of what is left today; after the response, the reservation is replaced by
-// the real tokens_generated (or released if the request failed). Checking
-// "enough left?" without reserving would let concurrent requests from one key
-// all pass the check and overshoot the quota together.
+// The quota reserves max_tokens before forwarding and settles to the real
+// tokens_generated afterwards (0 on failure). Check-then-charge would let
+// concurrent requests from one key overshoot together.
 
 type limits struct {
 	RequestsPerMinute int
@@ -72,7 +70,6 @@ func perMinute(n int) rate.Limit { return rate.Limit(float64(n) / 60) }
 
 func utcDay(t time.Time) string { return t.UTC().Format(time.DateOnly) }
 
-// untilUTCMidnight is how long until the daily quota resets.
 func untilUTCMidnight(t time.Time) time.Duration {
 	t = t.UTC()
 	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, time.UTC).Sub(t)
@@ -86,7 +83,6 @@ type rateInfo struct {
 	RetryAfter time.Duration // 0 if the request was allowed
 }
 
-// allowRequest takes one request from the key's bucket.
 func (l *limiter) allowRequest(k *apiKey) rateInfo {
 	l.mu.Lock()
 	defer l.mu.Unlock()

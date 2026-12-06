@@ -22,7 +22,7 @@ A production-quality, containerized distributed ML inference system.
   its Python ML service. This is implemented and working — don't propose
   N:1 or shared-pool alternatives without discussing first.
 
-## Current state (last updated 2026-09-27, v0.5.6)
+## Current state (last updated 2026-12-06)
 
 - Full Docker stack, 7 containers, verified live request chain:
   `client → frontend:8080 → worker-N:50051 → ml-service-N:50060 → TinyLlama → real output`
@@ -32,9 +32,10 @@ A production-quality, containerized distributed ML inference system.
   tests with race coverage.
 - **Phase 5 (Kubernetes) is COMPLETE.** A 3-node kind cluster named
   `inference` exists (context `kind-inference`). Running: `inference-pair`
-  Deployment (worker v0.7.4 + ML v0.7.1 as a native sidecar, spread across
+  Deployment (worker v0.8.0 + ML v0.7.1 as a native sidecar, spread across
   nodes, gRPC readiness/liveness probes), headless Service `inference-pair`,
-  frontend v0.7.4 behind NodePort 30080 → host 18080, HPA `inference-pair`
+  frontend v0.8.0 (ClusterIP), gateway v0.8.4 behind NodePort 30080 → host
+  18080 (HTTPS), HPA `inference-pair`
   (2–3 replicas on `worker_queue_depth`). Namespace `monitoring` holds Helm
   releases `prometheus`, `prometheus-adapter` and `grafana` (community chart
   14.7.0; dashboard from `k8s/monitoring/dashboards`). Namespace
@@ -57,16 +58,23 @@ A production-quality, containerized distributed ML inference system.
   and keeps `round_robin` after measuring `least_request`; the worker has an ML
   circuit breaker read by the frontend's client-side health checks (§4.0d,
   §9.25). No separate router service (§9.26).
-- `project_2.md` is at v0.5.7 and reflects actual (not planned) state.
-  Phase 5 progress table is in §7, kind run steps in §6.5, decisions §9.14–9.26.
+- **Phase 8 (API gateway) is COMPLETE** (2026-12-06; 8.5 skipped). `cmd/gateway`:
+  HTTPS/JSON `POST /v1/completions`, API keys as SHA-256 hashes in the Secret
+  `gateway-api-keys` (`scripts/api-keys.sh`), per-key request rate + daily token
+  quota in memory, TLS from the Secret `gateway-tls` (`scripts/make-dev-certs.sh`),
+  both reloaded without a restart. Local credentials live in `secrets/`
+  (gitignored); the working key is `secrets/dev-1.key`. End-to-end checks:
+  `make integration-test`. Results: `PHASE8_PLAN.md`; numbers: `BENCHMARKS.md`.
+- `project_2.md` reflects actual (not planned) state. Progress tables in §7,
+  kind run steps in §6.5, decisions §9, known issues and release limitations §10.
   `PHASE6_PLAN.md` holds the Phase 6 measurements and the deferred M4–M5 design.
 
 ## On the horizon (in order)
 
-1. **Next is the user's choice:** Phase 8 (API gateway: auth, rate limiting,
-   validation, TLS) or the deferred Phase 6 M4–M5 (vLLM on Kubernetes, rented
-   GPU VM). Small gaps left by Phase 7: `grpc.health.v1` in the ML service (so
-   liveness can restart a frozen model) and detecting a slow-but-working pod.
+1. **Release preparation** (`RELEASE_CHECKLIST.md`): the user reviews the checklist
+   before any GitHub release. No new features until then. Afterwards: the deferred
+   Phase 6 M4–M5 (vLLM on Kubernetes, rented GPU VM), `grpc.health.v1` in the ML
+   service, detecting a slow-but-working pod.
 2. **Experiment hygiene on kind** (learned in Phase 7): pin the HPA *after*
    `kubectl apply -k` (apply resets it); start background processes via
    `kubectl exec` with output redirected (or exec never returns); signal a

@@ -210,14 +210,10 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// readyz: this gateway can serve. It deliberately does not check the frontend
-// (Phase 8.1 step 7): when the frontend restarted, an unready gateway left the
-// Service with no endpoints, and clients got "connection refused" for ~15s
-// instead of a JSON 503. Taking a gateway out of rotation only helps if another
-// one could do better, and every gateway shares the same frontend. Frontend
-// trouble shows up as 503s in gateway_requests_total and the logs instead.
-// API keys need no check here: the gateway does not start without a valid key
-// file, and a failed reload keeps the last good keys.
+// readyz: this gateway can serve. It deliberately ignores the frontend
+// (project_2.md §9.27): an unready gateway turns JSON 503s into refused
+// connections, and every gateway shares the same frontend anyway. Keys and the
+// certificate need no check: the gateway does not start without them.
 func (g *gateway) readyz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }

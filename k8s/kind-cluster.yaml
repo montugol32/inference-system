@@ -1,19 +1,22 @@
+# kind's own config (not applied with kubectl). A template: scripts/kind-up.sh
+# fills in MODEL_DIR (this checkout's ml/models, as an absolute path: kind needs
+# one) and HOST_PORT (18080), then runs `kind create cluster`.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: inference
 nodes:
   - role: control-plane
     extraPortMappings:
-      - containerPort: 30080
-        hostPort: 18080
+      - containerPort: 30080   # the gateway's NodePort (k8s/overlays/local)
+        hostPort: HOST_PORT
         protocol: TCP
   - role: worker
     extraMounts:
-      - hostPath: /home/montu/inference-system/ml/models
+      - hostPath: MODEL_DIR
         containerPath: /models
         readOnly: true
   - role: worker
     extraMounts:
-      - hostPath: /home/montu/inference-system/ml/models
+      - hostPath: MODEL_DIR
         containerPath: /models
         readOnly: true
